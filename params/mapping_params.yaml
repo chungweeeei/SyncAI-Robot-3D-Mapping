@@ -4,10 +4,9 @@
 # What belongs to one kind of robot's body is in params/models/<robot_model>.yaml,
 # which the launch loads after this file (robot_model from the system INI, g23
 # when absent) and without which it refuses to start, as syncai_driver_manager's
-# launch does: map_clean_min_range and map_clean_lidar_height (2026-11-24), and
-# map_clean_track_clear_height (2026-11-26). Every model's file sets all three:
-# with none here, a model that left one out would run
-# on the C++ default, which is the G23's.
+# launch does: map_clean_min_range, map_clean_lidar_height and
+# map_clean_track_clear_height. Every model's file sets all three: they have no
+# default in the node, which refuses to start without one of them.
 #
 # Loaded by mapping.launch.py; `/**/pgo_node:` keeps the file namespace-independent
 # (the node runs at /<robot_id>/pgo). Inputs, frames and the LIO reset service are

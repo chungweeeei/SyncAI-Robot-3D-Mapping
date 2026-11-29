@@ -244,15 +244,25 @@ how to convert one to `octomap.bt` offline. It rewrites `map.pcd` too, identical
 params (it re-cleans from the raw patches). A bare `map.pcd` cannot be converted: without scan
 origins there is no free space.
 
+**A hand run starts from the map's own parameters**: the `params` of the `map_clean.recipe.json`
+already there (what `pgo_node` cleaned it with, the robot model's body among them), with the
+options given on the command line laid over them, so a bare `clean_map map/<name>` re-cleans an
+M20's map as an M20's. That includes the save's `octomap` choice: a map saved with its 3D map gets
+the tree rebuilt, `--octomap 0` to leave it out. The robot's body, `--min-range`,
+`--lidar-height` and `--track-clear-height`, has no default: on a directory with no sidecar (or
+one written before a key existed) the three must be given, and the tool exits 1 naming the one
+it lacks rather than clean around another robot's floor.
+
 ```bash
 ros2 run syncai_mapping clean_map map/<name>
 ros2 run syncai_mapping clean_map map/<name> --lock none --dynamic-min-miss 0   # sparse rule only
 ros2 run syncai_mapping clean_map map/<name> --octomap 1                        # also octomap.bt
-#   --voxel-size 0.1 --max-range 20 --min-range 0.5 --lidar-height 0.481 --floor-band 0.25 --floor-band-dynamic 0.1
-#   --dynamic-max-height 2.0 --floor-radius 10 --sparse-min-hits 2 --dynamic-miss-ratio 2.0
-#   --dynamic-min-miss 3 --track-clear-radius 0.2 --track-clear-height 0.6 --clip-below-floor 1
-#   --octomap 0 --floor-fill-radius 3 --nice 0 --lock /dev/shm/syncai_pgo/clean_map.lock|none
-#   --started-at <ISO-8601>
+# Each value not given: the sidecar's, else the one shown. <m> = the robot's body, no default.
+#   --voxel-size 0.1 --max-range 20 --min-range <m> --lidar-height <m> --floor-band 0.25
+#   --floor-band-dynamic 0.1 --dynamic-max-height 2.0 --floor-radius 10 --sparse-min-hits 2
+#   --dynamic-miss-ratio 2.0 --dynamic-min-miss 3 --track-clear-radius 0.2
+#   --track-clear-height <m> --clip-below-floor 1 --octomap 0 --floor-fill-radius 3 --nice 0
+#   --lock /dev/shm/syncai_pgo/clean_map.lock|none --started-at <ISO-8601>
 # exit 0 ok · 1 usage · 2 no poses.txt / readable patch · 3 failed · 4 interrupted
 cat map/<name>/map_clean.recipe.json
 ```
@@ -267,14 +277,19 @@ of the voxels to make floor, one per xy column, with the resolution they were pa
 standalone viewer's export has the same shape. `apply_octomap_edits` is what puts them in the tree:
 
 ```bash
-ros2 run syncai_mapping apply_octomap_edits map/<name>            # [--clearance 0.6] [--edits octomap_edits.json]
+ros2 run syncai_mapping apply_octomap_edits map/<name>            # [--clearance <m>] [--edits octomap_edits.json]
 # exit 0 ok · 1 usage · 2 no octomap.bt / no record / unreadable record · 3 failed
 ```
 
-- Each key becomes an occupied voxel, and the `clearance` (0.6 m, the planner's `body_clearance`)
+- Each key becomes an occupied voxel, and the `clearance` (the planner's `body_clearance`)
   above it is marked observed-free — the planner rejects a floor with unknown space over it
   (`no_free_above` / `clearance_unknown`). A voxel already occupied in that band is left: a wall
   foot or a shelf, which the planner then refuses on its own, rightly.
+- **The clearance is the robot's**, 0.6 m on a G23 and 0.8 m on an M20, and has no default here:
+  a patch cleared 0.6 m high is still refused by an M20's planner. Not given, it is the
+  `track_clear_height` in the map's `map_clean.recipe.json`, which each model's params file sets
+  to that same `body_clearance`; with no sidecar (or one from before that key) the tool exits 1
+  and asks for `--clearance`.
 - **It starts from `octomap.raw.bt` every time.** The first apply copies the clean's tree there;
   later ones read it and rewrite `octomap.bt` (`.tmp` + rename), so the result is a function of
   the record alone, a patch erased in the console really goes, and a rerun is idempotent. A new
@@ -423,14 +438,18 @@ own thread from a copy of the keyframes.
 From `params/mapping_params.yaml` (keyed `/**/pgo_node:`), then the robot model's
 `params/models/<robot_model>.yaml` under the same key (2026-11-24, the layout
 `syncai_driver_manager` has). Read once at startup and on every reset; `ros2 param set`
-afterwards has no effect. A missing or misspelt key falls back to the default silently.
+afterwards has no effect. A missing or misspelt key falls back to the default silently, except
+the three below that have none.
 
 **Per model.** The launch reads `[system] robot_model` from the system INI (`g23` when the key
 is absent) and loads `params/models/<robot_model>.yaml` after the shared file. The keys
 that depend on the robot's body, `map_clean_min_range`, `map_clean_lidar_height` and
-`map_clean_track_clear_height`, are in the model files only, and the launch **refuses** a model
-with no file or one that leaves any unset: the C++ default is the G23's, and another robot mapping on it would clean its
-floor 10+ cm off and look healthy. `g23.yaml` holds the values the shared file had;
+`map_clean_track_clear_height`, are in the model files only and have **no default in the node**:
+the launch refuses a model with no file, and `pgo_node` refuses to start when one of the three
+is unset, naming it. A default would be one robot's, and another mapping on it would clean its
+floor 10+ cm off and look healthy. `clean_map` and `apply_octomap_edits` run by hand have none
+either: they take the body from the map's own sidecar (see "Cleaning map.pcd"). `g23.yaml` holds
+the values the shared file had;
 `m20.yaml` (DEEP Robotics Lynx M20) the lidar height measured on robot01 (0.60 m: the floor
 0.55–0.58 m below the vendor's merged cloud, its IMU 0.0435 m above that) and the G23's body
 cut-off as a first guess. A new model's file needs a colcon build before a launch sees it.
@@ -482,8 +501,8 @@ same model.
 | `map_cloud_pub_period` | `3.0` | s, minimum gap between map publishes |
 | `map_clean_enabled` | `true` | spawn `clean_map` after a save with patches |
 | `map_clean_voxel_size` | `0.1` | m |
-| `map_clean_max_range` / `map_clean_min_range` | `20.0` / `0.5` (model file) | m, judging range / robot-body cut-off. Points outside are not judged and stay in `map.pcd`. `max_range` is not the lidar's range; keep it below it |
-| `map_clean_lidar_height` | `0.481` G23, `0.60` M20 (model file) | m, Point-LIO's body frame (the IMU) above the floor; also rebuilds a hint-less resume's keyframe z from the localizer's `ground_z` |
+| `map_clean_max_range` / `map_clean_min_range` | `20.0` / none: `0.5` G23, `0.5` M20 (model file) | m, judging range / robot-body cut-off. Points outside are not judged and stay in `map.pcd`. `max_range` is not the lidar's range; keep it below it |
+| `map_clean_lidar_height` | none: `0.481` G23, `0.60` M20 (model file) | m, Point-LIO's body frame (the IMU) above the floor; also rebuilds a hint-less resume's keyframe z from the localizer's `ground_z` |
 | `map_clean_floor_band` | `0.25` | m, band around the floor exempt from both rules |
 | `map_clean_floor_band_dynamic` | `0.1` | m, the dynamic rule's own exemption: above this the rule applies inside `floor_band` too. People's feet and ankles sit 0.1–0.25 m up and stayed in the map at every stop (dp1f_1012: the operator's, seen once from 3 m ahead, passed through 30–40 times); the floor itself lies within a voxel of the local floor |
 | `map_clean_floor_radius` | `10.0` | m, keyframes within this set a cell's floor |
@@ -491,7 +510,7 @@ same model.
 | `map_clean_dynamic_miss_ratio` / `map_clean_dynamic_min_miss` | `2.0` / `3` | dynamic rule; `min_miss` is an **int**, `<= 0` = off |
 | `map_clean_sparse_min_hits` | `2` | **int**, sparse rule; `<= 1` = off |
 | `map_clean_track_clear_radius` | `0.2` | m, the robot's-own-path rule ("Cleaning map.pcd"); under the body's half-width; `<= 0` = off |
-| `map_clean_track_clear_height` | `0.6` G23, `0.8` M20 (model file) | m above the floor the path rule clears up to: the Workspace planner's `body_clearance` for that model |
+| `map_clean_track_clear_height` | none: `0.6` G23, `0.8` M20 (model file) | m above the floor the path rule clears up to: the Workspace planner's `body_clearance` for that model |
 | `map_clean_clip_below_floor` | `true` | stop rays at the floor |
 | `map_clean_octomap` | `false` | also write `octomap.bt` |
 | `map_clean_floor_fill_radius` | `3.0` | m, infer floor in `octomap.bt` this far from the path; `<= 0` = off |

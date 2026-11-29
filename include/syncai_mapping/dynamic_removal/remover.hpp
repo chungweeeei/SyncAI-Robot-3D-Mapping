@@ -21,11 +21,15 @@
 // No OctoMap or PCL header here: pgo_node includes this for Params and the
 // file names and links neither library.
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace syncai_mapping::dynamic_removal
 {
@@ -40,7 +44,12 @@ inline constexpr const char * kMapFile = "map.pcd";
 inline constexpr const char * kOctomapFile = "octomap.bt";
 
 // One field per CLI flag, per pgo_node ROS parameter (map_clean_<name>) and
-// per key of the sidecar's "params". Defaults are mapping_params.yaml's.
+// per key of the sidecar's "params" (kParamFields below). Defaults are
+// mapping_params.yaml's, except the three that are the robot's body
+// (min_range, lidar_height, track_clear_height): those have none. They differ
+// per robot model (params/models/<robot_model>.yaml), and a default here was
+// the G23's, which a clean of another robot's map ran on without a word: its
+// floor 12 cm off on an M20. Unset is NaN; see missingBodyParam().
 struct Params
 {
   // Voxel edge (m): the unit a point is judged in.
@@ -52,9 +61,11 @@ struct Params
   // misses through real structure.
   double max_range = 20.0;
   // Returns closer than this (m) are the robot's body: ignored, and kept.
-  double min_range = 0.5;
+  // The robot's body: no default.
+  double min_range = std::numeric_limits<double>::quiet_NaN();
   // Lidar origin above the floor (m); a keyframe's z minus this is its floor.
-  double lidar_height = 0.481;
+  // The robot's body: no default.
+  double lidar_height = std::numeric_limits<double>::quiet_NaN();
   // +- m around the local floor where the sparse rule does not apply: the
   // floor is sampled thinly, so a single hit is the norm there, and grazing
   // rays carve real floor voxels "free".
@@ -116,7 +127,8 @@ struct Params
   // later run on (see above) is not cleared: a run's path says nothing about
   // what arrived after it. track_clear_radius <= 0 turns this off.
   double track_clear_radius = 0.2;
-  double track_clear_height = 0.6;
+  // The robot's body: no default.
+  double track_clear_height = std::numeric_limits<double>::quiet_NaN();
   // Rays that would pass more than (floor_band - voxel_size) below their own
   // keyframe's floor stop there, and their returns count as "clipped" rather
   // than hits: specular reflections off a glossy floor, whose rays would
@@ -136,6 +148,45 @@ struct Params
   // rules.
   double floor_fill_radius = 3.0;
 };
+
+// Every field of Params by the key it has in the sidecar's "params", in the
+// order that document lists them. The one list of them: what writes and reads
+// the sidecar goes through it, so a field added to Params and here is in both.
+struct ParamField
+{
+  const char * key;
+  std::variant<double Params::*, int Params::*, bool Params::*> member;
+};
+inline const std::array<ParamField, 16> kParamFields = {{
+  {"voxel_size", &Params::voxel_size},
+  {"max_range", &Params::max_range},
+  {"min_range", &Params::min_range},
+  {"lidar_height", &Params::lidar_height},
+  {"floor_band", &Params::floor_band},
+  {"floor_band_dynamic", &Params::floor_band_dynamic},
+  {"dynamic_max_height", &Params::dynamic_max_height},
+  {"floor_radius", &Params::floor_radius},
+  {"sparse_min_hits", &Params::sparse_min_hits},
+  {"dynamic_miss_ratio", &Params::dynamic_miss_ratio},
+  {"dynamic_min_miss", &Params::dynamic_min_miss},
+  {"track_clear_radius", &Params::track_clear_radius},
+  {"track_clear_height", &Params::track_clear_height},
+  {"clip_below_floor", &Params::clip_below_floor},
+  {"octomap", &Params::octomap},
+  {"floor_fill_radius", &Params::floor_fill_radius},
+}};
+
+// The first of the robot's body parameters that is still unset, by its key
+// ("min_range", "lidar_height", "track_clear_height"); nullptr when all three
+// are set. Whoever fills a Params asks before using it, and clean() refuses
+// one that fails this.
+inline const char * missingBodyParam(const Params & p)
+{
+  if (std::isnan(p.min_range)) return "min_range";
+  if (std::isnan(p.lidar_height)) return "lidar_height";
+  if (std::isnan(p.track_clear_height)) return "track_clear_height";
+  return nullptr;
+}
 
 struct Measurements
 {
@@ -190,7 +241,9 @@ public:
 // A save into dir mid-clean changes poses.txt's fingerprint and fails this
 // one ("superseded") rather than rename the OLD save's outputs over it.
 // Throws InputError or std::runtime_error naming files relative to dir only:
-// what() lands in the sidecar, which must hold no absolute path.
+// what() lands in the sidecar, which must hold no absolute path. Throws
+// std::invalid_argument, before anything is read, for params whose
+// missingBodyParam() is not nullptr.
 bool clean(
   const std::filesystem::path & dir, const Params & params, Measurements & out,
   const Progress & progress = {});

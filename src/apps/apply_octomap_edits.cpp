@@ -1,7 +1,12 @@
-// apply_octomap_edits <map_dir> [--clearance 0.6] [--edits octomap_edits.json]:
+// apply_octomap_edits <map_dir> [--clearance <m>] [--edits octomap_edits.json]:
 // patch a saved map's octomap.bt with the ground the console's editor
 // marked. Run by hand after a save in the console:
 // `ros2 run syncai_mapping apply_octomap_edits map/<name>`.
+//
+// The clearance is the robot's body (the planner's body_clearance) and has no
+// default here. Not given, it is the track_clear_height the map's
+// map_clean.recipe.json records: the value the clean that built this tree ran
+// with, which every robot model's params file sets to that same clearance.
 //
 // Exit codes: 0 ok, 1 usage, 2 no usable input (no octomap.bt, no record, a
 // record this build cannot read), 3 apply or write failed.
@@ -9,6 +14,7 @@
 // Not a ROS node, for clean_map's reason: a batch job needs no DDS
 // participant, and it then runs anywhere with OctoMap.
 
+#include <cmath>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -16,17 +22,22 @@
 #include <string>
 
 #include "syncai_mapping/dynamic_removal/edits.hpp"
+#include "syncai_mapping/dynamic_removal/recipe.hpp"
+#include "syncai_mapping/dynamic_removal/remover.hpp"
 
 namespace
 {
 
 namespace fs = std::filesystem;
+namespace dr = syncai_mapping::dynamic_removal;
 namespace ed = syncai_mapping::dynamic_removal::edits;
 
 void usage()
 {
-  std::cerr << "usage: apply_octomap_edits <map_dir> [--clearance 0.6] [--edits " << ed::kEditsFile
-            << "]\n";
+  std::cerr << "usage: apply_octomap_edits <map_dir> [--clearance <m>] [--edits " << ed::kEditsFile
+            << "]\n"
+            << "--clearance not given: the track_clear_height <map_dir>/"
+            << dr::recipe::kSidecarFile << " records.\n";
 }
 
 bool parseDouble(const std::string & s, double & out)
@@ -89,6 +100,27 @@ int main(int argc, char ** argv)
   if (!fs::is_directory(dir)) {
     std::cerr << "[apply_octomap_edits] " << dir << " is not a directory\n";
     return 2;
+  }
+
+  // The clearance the map's own clean ran with, unless one was asked for.
+  if (std::isnan(params.clearance)) {
+    dr::Params cleaned_with;
+    std::string why;
+    if (!dr::recipe::readParams(dir, cleaned_with, why)) {
+      std::cerr << "[apply_octomap_edits] --clearance is not set (" << why
+                << " to take it from). It is the robot's body and has no default: give the "
+                   "planner's body_clearance for this robot.\n";
+      return 1;
+    }
+    if (std::isnan(cleaned_with.track_clear_height)) {
+      std::cerr << "[apply_octomap_edits] --clearance is not set, and " << dr::recipe::kSidecarFile
+                << " records no track_clear_height (a map cleaned before it had one). Give the "
+                   "planner's body_clearance for this robot.\n";
+      return 1;
+    }
+    params.clearance = cleaned_with.track_clear_height;
+    std::cout << "[apply_octomap_edits] clearance " << params.clearance << " m, from "
+              << dr::recipe::kSidecarFile << std::endl;
   }
 
   ed::Measurements m;

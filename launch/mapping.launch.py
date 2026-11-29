@@ -15,8 +15,6 @@
 import configparser
 import os
 
-import yaml
-
 import launch
 import launch_ros.actions
 from launch import logging as launch_logging
@@ -36,11 +34,6 @@ DEFAULT_MAP_CLOUD_DIR = "/dev/shm/syncai_pgo"
 # Every INI before [system] robot_model existed is a G23's (the Workspace's
 # launches read the key the same way).
 DEFAULT_ROBOT_MODEL = "g23"
-
-# The keys a model's file must set: what differs with the robot's body. Not in
-# the shared params file, so a model that left one out would run on the C++
-# default -- the G23's -- and clean its maps around the wrong floor.
-MODEL_KEYS = ("map_clean_min_range", "map_clean_lidar_height", "map_clean_track_clear_height")
 
 logger = launch_logging.get_logger("mapping.launch")
 
@@ -92,12 +85,12 @@ def model_params_file(pkg_share: str, model: str) -> str:
     """
     Return params/models/<model>.yaml in this package's share.
 
-    Raises when it is missing, unreadable, or leaves out one of MODEL_KEYS.
-
-    Nothing falls back, as in syncai_driver_manager and the Workspace's launches:
-    another robot mapping on the G23's lidar height would clean its floor 10+ cm
-    off and look healthy doing it. A new model's file needs a colcon build of this
-    package before a launch finds it (--symlink-install links each file).
+    Raises when the model has none: nothing falls back, as in
+    syncai_driver_manager and the Workspace's launches. What the file must hold
+    is pgo_node's to judge, not this launch's: the three body parameters have no
+    default there, so a file that leaves one out stops the node at startup,
+    naming it. A new model's file needs a colcon build of this package before a
+    launch finds it (--symlink-install links each file).
     """
     path = os.path.join(pkg_share, "params", "models", f"{model}.yaml")
     if not os.path.isfile(path):
@@ -105,22 +98,7 @@ def model_params_file(pkg_share: str, model: str) -> str:
             f"robot_model '{model}' has no params/models/{model}.yaml in syncai_mapping; "
             "add one (see params/models/g23.yaml) and rebuild, or fix [system] robot_model"
         )
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-        params = (data.get("/**/pgo_node") or {}).get("ros__parameters") or {}
-    except (OSError, yaml.YAMLError, AttributeError) as e:
-        raise RuntimeError(f"robot_model '{model}': '{path}' is unreadable ({e})") from e
-    missing = [k for k in MODEL_KEYS if k not in params]
-    if missing:
-        raise RuntimeError(
-            f"robot_model '{model}': '{path}' leaves {missing} unset under /**/pgo_node "
-            "(the C++ default is the G23's)"
-        )
-    logger.info(
-        f"robot_model '{model}': {path} "
-        + ", ".join(f"{k} {params[k]}" for k in MODEL_KEYS)
-    )
+    logger.info(f"robot_model '{model}': {path}")
     return path
 
 

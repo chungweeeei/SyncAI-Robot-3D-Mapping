@@ -543,6 +543,18 @@ void PGONode::loadParameters()
   mc.octomap = this->declare_parameter("map_clean_octomap", mc.octomap);
   mc.floor_fill_radius =
     this->declare_parameter("map_clean_floor_fill_radius", mc.floor_fill_radius);
+  // The robot's body has no default (dynamic_removal::Params): a node that came up without its
+  // model's params file would clean every map around another robot's floor, and place a resume
+  // from the localizer's last pose on it, and look healthy doing both. Refused here instead, as
+  // a wrong parameter type is.
+  if (const char * key = dynamic_removal::missingBodyParam(mc)) {
+    const std::string message =
+      std::string("map_clean_") + key +
+      " is not set. It is the robot's body and has no default: load "
+      "params/models/<robot_model>.yaml (mapping.launch.py does) or set it.";
+    RCLCPP_FATAL(this->get_logger(), "[PGONode] %s", message.c_str());
+    throw std::runtime_error(message);
+  }
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode] map cleaning after save: %s | voxel %.3f m, range %.1f-%.1f m, lidar height "

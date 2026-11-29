@@ -816,6 +816,12 @@ bool clean(
   const Progress & progress)
 {
   out = Measurements{};
+  // NaN compares false with everything: an unset min_range would cut nothing, an unset
+  // lidar_height leave every voxel without a floor, and the clean would still "succeed".
+  if (const char * key = missingBodyParam(params)) {
+    throw std::invalid_argument(
+      std::string(key) + " is not set: it is the robot's body and has no default");
+  }
   auto removeTmp = [&]() {
     for (const char * name : {kMapFile, kOctomapFile}) {
       std::error_code ec;

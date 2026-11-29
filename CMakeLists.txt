@@ -108,8 +108,10 @@ target_link_libraries(dynamic_removal_edits
   PUBLIC ${OCTOMAP_LIBRARIES}
   PRIVATE nlohmann_json::nlohmann_json)
 
+# The sidecar reader too: the tool takes its clearance from the map's own
+# map_clean.recipe.json (the standard library and JSON, still no PCL).
 add_executable(apply_octomap_edits src/apps/apply_octomap_edits.cpp)
-target_link_libraries(apply_octomap_edits dynamic_removal_edits)
+target_link_libraries(apply_octomap_edits dynamic_removal_edits dynamic_removal_recipe)
 
 # ---- pgo_node: the online pose graph (mapping session) ----------------------
 # The pose graph is ROS-free, so the unit tests link it too.

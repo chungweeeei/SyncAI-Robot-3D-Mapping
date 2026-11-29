@@ -8,6 +8,8 @@
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
+#include <variant>
 
 #include "nlohmann/json.hpp"
 
@@ -31,22 +33,9 @@ Json head(const char * status, const std::string & started_at)
 Json paramsJson(const Params & p)
 {
   Json j;
-  j["voxel_size"] = p.voxel_size;
-  j["max_range"] = p.max_range;
-  j["min_range"] = p.min_range;
-  j["lidar_height"] = p.lidar_height;
-  j["floor_band"] = p.floor_band;
-  j["floor_band_dynamic"] = p.floor_band_dynamic;
-  j["dynamic_max_height"] = p.dynamic_max_height;
-  j["floor_radius"] = p.floor_radius;
-  j["sparse_min_hits"] = p.sparse_min_hits;
-  j["dynamic_miss_ratio"] = p.dynamic_miss_ratio;
-  j["dynamic_min_miss"] = p.dynamic_min_miss;
-  j["track_clear_radius"] = p.track_clear_radius;
-  j["track_clear_height"] = p.track_clear_height;
-  j["clip_below_floor"] = p.clip_below_floor;
-  j["octomap"] = p.octomap;
-  j["floor_fill_radius"] = p.floor_fill_radius;
+  for (const ParamField & f : kParamFields) {
+    std::visit([&](auto member) { j[f.key] = p.*member; }, f.member);
+  }
   return j;
 }
 
@@ -161,6 +150,53 @@ std::string failed(
   j["params"] = paramsJson(params);
   j["error"] = line;
   return dump(j);
+}
+
+bool readParams(const std::filesystem::path & dir, Params & params, std::string & why)
+{
+  std::ifstream in(dir / kSidecarFile);
+  if (!in) {
+    why = std::string("no ") + kSidecarFile;
+    return false;
+  }
+  const nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+  if (doc.is_discarded() || !doc.is_object()) {
+    why = std::string(kSidecarFile) + " is not a JSON object";
+    return false;
+  }
+  const auto it = doc.find("params");
+  if (it == doc.end() || !it->is_object()) {
+    why = std::string(kSidecarFile) + " has no params";
+    return false;
+  }
+  // Into a copy, so a document that turns out wrong half way changes nothing.
+  Params read = params;
+  for (const ParamField & f : kParamFields) {
+    const auto v = it->find(f.key);
+    if (v == it->end()) continue;
+    const bool ok = std::visit(
+      [&](auto member) {
+        using T = std::decay_t<decltype(read.*member)>;
+        if constexpr (std::is_same_v<T, bool>) {
+          if (!v->is_boolean()) return false;
+        } else if constexpr (std::is_same_v<T, int>) {
+          if (!v->is_number_integer()) return false;
+        } else {
+          // null is how a NaN was written: a field unset when the document was.
+          if (v->is_null()) return true;
+          if (!v->is_number()) return false;
+        }
+        read.*member = v->template get<T>();
+        return true;
+      },
+      f.member);
+    if (!ok) {
+      why = std::string(kSidecarFile) + ": params." + f.key + " has the wrong type";
+      return false;
+    }
+  }
+  params = read;
+  return true;
 }
 
 void writeAtomic(const std::filesystem::path & dir, const std::string & json)

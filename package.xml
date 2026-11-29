@@ -46,10 +46,9 @@
        GTSAM is source-built into /usr/local and has no matching rosdep key,
        so a <depend> would only make `rosdep check` fail. -->
 
-  <!-- launch/mapping.launch.py: the launch API, and PyYAML to check a model's params file. -->
+  <!-- launch/mapping.launch.py -->
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
-  <exec_depend>python3-yaml</exec_depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
   <test_depend>ament_lint_auto</test_depend>

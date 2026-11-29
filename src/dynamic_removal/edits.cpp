@@ -82,6 +82,10 @@ Edits read(const fs::path & dir, const std::string & file)
 
 void apply(const fs::path & dir, const Edits & edits, const Params & params, Measurements & out)
 {
+  // Also false for NaN, which is Params' "not set".
+  if (!(params.clearance >= 0.0)) {
+    throw std::invalid_argument("clearance is not set: it is the robot's body and has no default");
+  }
   const fs::path tree_path = dir / kOctomapFile;
   const fs::path raw_path = dir / kRawOctomapFile;
   std::error_code ec;

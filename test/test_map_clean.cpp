@@ -44,7 +44,10 @@ namespace dr = syncai_mapping::dynamic_removal;
 // voxel boundary and its voxel is the same in every scan.
 constexpr double kOff = 0.03;
 constexpr double kRoomX = 8.0, kRoomY = 6.0, kRoomZ = 2.6;
-constexpr double kLidarHeight = 0.481;  // Params::lidar_height
+// The robot's body, which dynamic_removal::Params has no default for (the G23's).
+constexpr double kLidarHeight = 0.481;
+constexpr double kMinRange = 0.5;
+constexpr double kTrackClearHeight = 0.6;
 // The robot walks along y = kPathY; the crate stands beside the path, between
 // it and the far wall, so a scan taken without it looks through where it is.
 constexpr double kPathY = kOff + 2.0;
@@ -242,6 +245,9 @@ protected:
   {
     Outcome out;
     dr::Params params;
+    params.min_range = kMinRange;
+    params.lidar_height = kLidarHeight;
+    params.track_clear_height = kTrackClearHeight;
     params.octomap = true;
     params.track_clear_radius = track_clear_radius;
     EXPECT_TRUE(dr::clean(m_dir, params, out.m));

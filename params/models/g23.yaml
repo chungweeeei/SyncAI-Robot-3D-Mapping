@@ -1,7 +1,7 @@
 # The G23's body, over params/mapping_params.yaml: loaded after it by
 # mapping.launch.py when the system INI's [system] robot_model is g23 (or names
-# none). The first two keys lived in the shared file until 2026-11-24, values
-# unchanged; every model's file sets all three.
+# none). Every model's file sets all three keys: pgo_node has no default for
+# them and refuses to start without one.
 
 /**/pgo_node:
   ros__parameters:
