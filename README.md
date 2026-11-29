@@ -469,9 +469,7 @@ same model.
 | `loop_submap_resolution` | `0.1` | m, voxel size of the GICP submap |
 | `loop_gicp_max_corr_dist` | `1.0` | m, max GICP correspondence distance |
 | `loop_gicp_num_threads` / `loop_gicp_num_neighbors` | `4` / `20` | **ints** |
-| `loop_planar_correction` | `true` | loop edge constrains only world x / y / yaw (`PlanarLoopFactor`); `false` = 6-DOF `BetweenFactor` |
-| `loop_noise_xy_sigma_m` / `loop_noise_yaw_sigma_deg` | `0.05` / `1.5` | planar loop sigmas; `<= 0` = use the fitness as variance |
-| `loop_noise_var_roll_pitch_z` | `0.01` | only with planar correction off |
+| `loop_noise_xy_sigma_m` / `loop_noise_yaw_sigma_deg` | `0.05` / `1.5` | sigmas of the loop edge, which constrains only world x / y / yaw (`PlanarLoopFactor`); `<= 0` = use the fitness as variance |
 | `keyframe_tilt_sigma_deg` | `0.5` | holds each keyframe's roll / pitch to pointlio's; `<= 0` = off |
 | `loop_robust_kernel` / `loop_robust_kernel_scale` | `huber` / `5.0` | **string** `huber` / `cauchy` / `none`, scale in loop-noise sigmas |
 | `loop_inlier_dist` | `0.2` | m, an overlap point this close to the submap is an inlier |
@@ -542,10 +540,10 @@ candidates and GICP-registers the current keyframe onto an 11-keyframe submap ar
   `loop_max_drift_ratio` of the path driven since the target. Look-alike places (symmetric
   corridors, the far side of a hall) align with a good inlier ratio but ask for a jump of their
   separation; Scan Context only considers targets this gate could pass.
-- **Planar, robust loop edge.** A 6-DOF loop edge bent the chain and produced a double floor; the
-  `PlanarLoopFactor` corrects only world x / y / yaw and leaves z / roll / pitch to the
-  gravity-aligned odometry. It carries a Huber kernel, and the update iterates until the newest
-  keyframe settles.
+- **Planar, robust loop edge.** A 6-DOF loop edge bent the chain and produced a double floor, so
+  there is none: the `PlanarLoopFactor` corrects only world x / y / yaw and leaves z / roll /
+  pitch to the gravity-aligned odometry. It carries a Huber kernel, and the update iterates until
+  the newest keyframe settles.
 - **Against a resumed map** the same search runs over the saved keyframes too, with three
   differences: a saved keyframe is always past the time gate, the path of its drift gate is the
   whole of the run so far, and a submap stops at a session's first and last keyframe (index

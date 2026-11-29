@@ -34,16 +34,12 @@
     loop_gicp_max_corr_dist: 1.0
     loop_gicp_num_threads: 4       # int
     loop_gicp_num_neighbors: 20    # int
-    # true: loop edge on world-frame x / y / yaw only (PlanarLoopFactor), z /
-    # roll / pitch left to the odometry. false: the fork's 6-DOF BetweenFactor.
-    loop_planar_correction: true
-    # planar false only: BetweenFactor variance on roll / pitch / z
-    # (x / y / yaw use the registration fitness).
-    loop_noise_var_roll_pitch_z: 0.01
-    # planar true only: loop yaw sigma, deg. <= 0 = variance = fitness, which
-    # the odometry edges outvote.
+    # A loop edge is on world-frame x / y / yaw only (PlanarLoopFactor); z /
+    # roll / pitch are left to the odometry.
+    # Loop yaw sigma, deg. <= 0 = variance = fitness, which the odometry edges
+    # outvote.
     loop_noise_yaw_sigma_deg: 1.5
-    # planar true only: loop x / y sigma, m. <= 0 = variance = fitness.
+    # Loop x / y sigma, m. <= 0 = variance = fitness.
     loop_noise_xy_sigma_m: 0.05
     # Per-keyframe roll / pitch prior to Point-LIO's gravity-aligned value, deg.
     # Without it a yaw correction leaks into pitch and the chain climbs or sinks.

@@ -359,10 +359,6 @@ void PGONode::loadParameters()
     this->declare_parameter("loop_gicp_num_threads", m_pgo_config.loop_gicp_num_threads);
   m_pgo_config.loop_gicp_num_neighbors =
     this->declare_parameter("loop_gicp_num_neighbors", m_pgo_config.loop_gicp_num_neighbors);
-  m_pgo_config.loop_planar_correction =
-    this->declare_parameter("loop_planar_correction", m_pgo_config.loop_planar_correction);
-  m_pgo_config.loop_noise_var_roll_pitch_z = this->declare_parameter(
-    "loop_noise_var_roll_pitch_z", m_pgo_config.loop_noise_var_roll_pitch_z);
   m_pgo_config.loop_noise_yaw_sigma_deg =
     this->declare_parameter("loop_noise_yaw_sigma_deg", m_pgo_config.loop_noise_yaw_sigma_deg);
   m_pgo_config.loop_noise_xy_sigma_m =
@@ -371,11 +367,9 @@ void PGONode::loadParameters()
     this->declare_parameter("keyframe_tilt_sigma_deg", m_pgo_config.keyframe_tilt_sigma_deg);
   RCLCPP_INFO(
     this->get_logger(),
-    "[PGONode] loop verification: gicp, max corr dist %.2f m, fitness gate %.3f, planar "
-    "correction %s, roll/pitch/z variance %.1e, planar xy sigma %.3f m%s, planar yaw sigma "
-    "%.2f deg%s, keyframe tilt sigma %.2f deg%s",
+    "[PGONode] loop verification: gicp, max corr dist %.2f m, fitness gate %.3f, planar loop "
+    "edge: xy sigma %.3f m%s, yaw sigma %.2f deg%s, keyframe tilt sigma %.2f deg%s",
     m_pgo_config.loop_gicp_max_corr_dist, m_pgo_config.loop_score_tresh,
-    m_pgo_config.loop_planar_correction ? "on" : "off", m_pgo_config.loop_noise_var_roll_pitch_z,
     m_pgo_config.loop_noise_xy_sigma_m,
     m_pgo_config.loop_noise_xy_sigma_m > 0.0 ? "" : " (<= 0: variance = fitness)",
     m_pgo_config.loop_noise_yaw_sigma_deg,

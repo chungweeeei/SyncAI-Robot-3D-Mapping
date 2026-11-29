@@ -200,16 +200,6 @@ TEST(ResumeMapping, SolvesWithoutTiltAnchors)
   expectResumed(r);
 }
 
-// The 6-DOF loop edge against a constant target: a prior at target * measurement.
-TEST(ResumeMapping, SixDofLoopsAgainstTheSavedMap)
-{
-  PoseGraphOptimizerConfig config = baseConfig();
-  config.loop_planar_correction = false;
-  const ResumeResult r = resume(config, 0.0006, 0.0);
-  print("6-DOF loops", r);
-  expectResumed(r);
-}
-
 // Scan Context needs a descriptor on the saved keyframes too, built when they are loaded. The
 // radius search is switched off as in test_loop_closure (a 1 cm radius, not drift-scaled), so
 // every loop here is one Scan Context found against the saved map.

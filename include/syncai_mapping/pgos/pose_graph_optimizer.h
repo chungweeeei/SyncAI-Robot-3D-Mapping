@@ -46,16 +46,13 @@ struct LoopPair
 {
   size_t source_id;
   size_t target_id;
-  M3D r_offset;
-  V3D t_offset;
   double score;
-  // World-frame correction behind r_offset / t_offset (the GICP result, projected to x / y / yaw
-  // with loop_planar_correction): moves the source keyframe onto the target submap. Kept for
-  // pgo_node's log (notably its z).
+  // World-frame correction (the GICP result, projected to x / y / yaw): moves the source keyframe
+  // onto the target submap. Kept for pgo_node's log.
   M3D gicp_r;
   V3D gicp_t;
   // (dx, dy, dyaw) of the corrected source relative to the target, world frame: the
-  // PlanarLoopFactor measurement. r_offset / t_offset feed the 6-DOF BetweenFactor instead.
+  // PlanarLoopFactor measurement.
   V3D planar_meas;
   // How far the registration moved the source keyframe in world z, before the planar projection
   // dropped it. Only logged within a run. Against a keyframe of a resumed map it is the height
@@ -79,22 +76,19 @@ struct PoseGraphOptimizerConfig
   double loop_gicp_max_corr_dist = 1.0;
   int loop_gicp_num_threads = 4;
   int loop_gicp_num_neighbors = 20;
-  // Constrain only world x / y / yaw (PlanarLoopFactor) instead of a 6-DOF BetweenFactor; the
-  // registration is projected onto x / y / yaw about world z first. Point-LIO's world frame is
-  // gravity-aligned, so a loop has nothing to add on z / roll / pitch, while a 6-DOF edge with a
-  // slightly wrong tilt bends the chain into a double floor (and a body-frame edge leaks x into z
-  // through the 15 deg lidar pitch). Off = the fork's 6-DOF behaviour.
-  bool loop_planar_correction = true;
-  // Only with loop_planar_correction = false: BetweenFactor variance on roll / pitch / z
-  // (rad^2 / m^2); x / y / yaw keep the fork's "variance = registration fitness".
-  double loop_noise_var_roll_pitch_z = 1e-2;
-  // Only with loop_planar_correction = true: yaw sigma (deg). The fork's "variance = fitness"
-  // read as rad^2 is a ~20 deg sigma, which the odometry chain (~1 deg accumulated) outvotes, so
-  // loops never corrected yaw. <= 0 = variance = fitness.
+  // A loop constrains world x / y / yaw only (PlanarLoopFactor); the registration is projected
+  // onto x / y / yaw about world z first. Point-LIO's world frame is gravity-aligned, so a loop
+  // has nothing to add on z / roll / pitch, while a 6-DOF edge with a slightly wrong tilt bends
+  // the chain into a double floor (and a body-frame edge leaks x into z through the 15 deg lidar
+  // pitch). There is no 6-DOF loop edge here for that reason.
+  //
+  // Yaw sigma (deg). "Variance = registration fitness" read as rad^2 is a ~20 deg sigma, which
+  // the odometry chain (~1 deg accumulated) outvotes, so loops never corrected yaw.
+  // <= 0 = variance = fitness.
   double loop_noise_yaw_sigma_deg = 1.5;
-  // Only with loop_planar_correction = true: x / y sigma (m). "Variance = fitness" is a
-  // 0.25-0.39 m sigma at typical corridor fitness, which a few hundred odometry edges outvote,
-  // leaving loops half-closed. <= 0 = variance = fitness.
+  // x / y sigma (m). "Variance = fitness" is a 0.25-0.39 m sigma at typical corridor fitness,
+  // which a few hundred odometry edges outvote, leaving loops half-closed.
+  // <= 0 = variance = fitness.
   double loop_noise_xy_sigma_m = 0.05;
   // Per-keyframe tilt anchor (GravityPriorFactor) sigma (deg), holding roll / pitch to the LIO.
   // Needed once loops correct yaw with real weight, or yaw is partly realised as pitch and the

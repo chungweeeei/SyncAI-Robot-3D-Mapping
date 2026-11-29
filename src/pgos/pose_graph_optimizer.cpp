@@ -442,25 +442,20 @@ void PoseGraphOptimizer::searchForLoopPairs()
 LoopPair PoseGraphOptimizer::makeLoopPair(
   size_t cur_idx, size_t loop_idx, const M4D & correction, double score)
 {
-  // World-frame correction mapping the source keyframe's world cloud onto the submap.
-  M4D loop_transform = correction;
-  // What the registration asked of the source's height, before the projection below drops it.
+  // `correction`: the world-frame transform mapping the source keyframe's world cloud onto the
+  // submap. What it asked of the source's height, before the projection below drops it:
   const V3D src_before = m_key_poses[cur_idx].t_global;
   const double registered_dz =
     (correction.block<3, 3>(0, 0) * src_before + correction.block<3, 1>(0, 3)).z() - src_before.z();
-  if (m_config.loop_planar_correction) {
-    // Keep only x / y / yaw; world z, roll and pitch stay as the graph has them. The source POSE
-    // is displaced by the registration's xy displacement (the raw translation column is
-    // meaningless far from the origin when the transform rotates) and yawed about world z.
-    const M3D r_full = loop_transform.block<3, 3>(0, 0);
-    const V3D t_full = loop_transform.block<3, 1>(0, 3);
-    const V3D src_t = m_key_poses[cur_idx].t_global;
-    const V3D displaced = r_full * src_t + t_full;
-    const M3D r_yaw = yawRotation(yawOf(r_full));
-    const V3D target_pos(displaced.x(), displaced.y(), src_t.z());
-    const V3D t_planar = target_pos - r_yaw * src_t;
-    loop_transform = toMatrix(r_yaw, t_planar);
-  }
+  // Keep only x / y / yaw; world z, roll and pitch stay as the graph has them. The source POSE is
+  // displaced by the registration's xy displacement (the raw translation column is meaningless
+  // far from the origin when the transform rotates) and yawed about world z.
+  const M3D r_full = correction.block<3, 3>(0, 0);
+  const V3D t_full = correction.block<3, 1>(0, 3);
+  const V3D displaced = r_full * src_before + t_full;
+  const M3D r_yaw = yawRotation(yawOf(r_full));
+  const V3D target_pos(displaced.x(), displaced.y(), src_before.z());
+  const M4D loop_transform = toMatrix(r_yaw, target_pos - r_yaw * src_before);
 
   LoopPair one_pair;
   one_pair.source_id = cur_idx;
@@ -470,15 +465,10 @@ LoopPair PoseGraphOptimizer::makeLoopPair(
   one_pair.gicp_r = loop_transform.block<3, 3>(0, 0);
   one_pair.gicp_t = loop_transform.block<3, 1>(0, 3);
 
-  // Corrected source pose, then relative to the target (for the 6-DOF BetweenFactor).
+  // The corrected source pose, then its world-frame (dx, dy, dyaw) from the target, for
+  // PlanarLoopFactor.
   M3D r_refined = one_pair.gicp_r * m_key_poses[cur_idx].r_global;
   V3D t_refined = one_pair.gicp_r * m_key_poses[cur_idx].t_global + one_pair.gicp_t;
-
-  one_pair.r_offset = m_key_poses[loop_idx].r_global.transpose() * r_refined;
-  one_pair.t_offset =
-    m_key_poses[loop_idx].r_global.transpose() * (t_refined - m_key_poses[loop_idx].t_global);
-
-  // World-frame (dx, dy, dyaw) of the corrected source vs the target, for PlanarLoopFactor.
   const V3D d = t_refined - m_key_poses[loop_idx].t_global;
   const double dyaw = yawOf(r_refined) - yawOf(m_key_poses[loop_idx].r_global);
   one_pair.planar_meas = V3D(d.x(), d.y(), PlanarLoopFactor::wrapAngle(dyaw));
@@ -507,50 +497,31 @@ void PoseGraphOptimizer::smoothAndUpdate()
       // throw, it is not in the graph).
       const bool prior_target = isPrior(pair.target_id);
       const KeyPoseWithCloud & target = m_key_poses[pair.target_id];
-      // Pose3 tangent order (roll, pitch, yaw, x, y, z). The 6-DOF fallback keeps the fork's
-      // "variance = fitness" on x / y / yaw but a tight value on roll / pitch / z, since the
-      // chain is too compliant in z to take a tilt or z request from a loop.
-      if (m_config.loop_planar_correction) {
-        // Fixed x / y and yaw sigmas: "variance = fitness" left the loop too weak to move either.
-        const double xy_var = m_config.loop_noise_xy_sigma_m > 0.0
-                                ? m_config.loop_noise_xy_sigma_m * m_config.loop_noise_xy_sigma_m
-                                : pair.score;
-        const double yaw_sigma = m_config.loop_noise_yaw_sigma_deg * M_PI / 180.0;
-        const double yaw_var =
-          m_config.loop_noise_yaw_sigma_deg > 0.0 ? yaw_sigma * yaw_sigma : pair.score;
-        const gtsam::SharedNoiseModel noise = robustify(
-          gtsam::noiseModel::Diagonal::Variances(gtsam::Vector3(xy_var, xy_var, yaw_var)));
-        if (!prior_target) {
-          m_graph.add(PlanarLoopFactor(pair.target_id, pair.source_id, pair.planar_meas, noise));
-          continue;
-        }
-        m_graph.add(PlanarAnchorFactor(
-          pair.source_id,
-          gtsam::Vector3(
-            target.t_global.x() + pair.planar_meas.x(), target.t_global.y() + pair.planar_meas.y(),
-            PlanarLoopFactor::wrapAngle(yawOf(target.r_global) + pair.planar_meas.z())),
-          noise));
-        // The height too, when asked for (see resume_loop_z_sigma_m). The source's z has not
-        // moved since makeLoopPair() read it: both run in the same keyframe tick.
-        if (m_config.resume_loop_z_sigma_m > 0.0)
-          m_graph.add(HeightPriorFactor(
-            pair.source_id, m_key_poses[pair.source_id].t_global.z() + pair.registered_dz,
-            robustify(gtsam::noiseModel::Isotropic::Sigma(1, m_config.resume_loop_z_sigma_m))));
+      // Fixed x / y and yaw sigmas: "variance = fitness" left the loop too weak to move either.
+      const double xy_var = m_config.loop_noise_xy_sigma_m > 0.0
+                              ? m_config.loop_noise_xy_sigma_m * m_config.loop_noise_xy_sigma_m
+                              : pair.score;
+      const double yaw_sigma = m_config.loop_noise_yaw_sigma_deg * M_PI / 180.0;
+      const double yaw_var =
+        m_config.loop_noise_yaw_sigma_deg > 0.0 ? yaw_sigma * yaw_sigma : pair.score;
+      const gtsam::SharedNoiseModel noise =
+        robustify(gtsam::noiseModel::Diagonal::Variances(gtsam::Vector3(xy_var, xy_var, yaw_var)));
+      if (!prior_target) {
+        m_graph.add(PlanarLoopFactor(pair.target_id, pair.source_id, pair.planar_meas, noise));
         continue;
       }
-      const double rpz = m_config.loop_noise_var_roll_pitch_z;
-      gtsam::Vector6 var;
-      var << rpz, rpz, pair.score, pair.score, pair.score, rpz;
-      const gtsam::SharedNoiseModel noise = robustify(gtsam::noiseModel::Diagonal::Variances(var));
-      const gtsam::Pose3 relative(gtsam::Rot3(pair.r_offset), gtsam::Point3(pair.t_offset));
-      if (prior_target) {
-        // A BetweenFactor from a fixed pose is a prior at that pose composed with the measurement.
-        const gtsam::Pose3 fixed(gtsam::Rot3(target.r_global), gtsam::Point3(target.t_global));
-        m_graph.add(gtsam::PriorFactor<gtsam::Pose3>(pair.source_id, fixed * relative, noise));
-      } else {
-        m_graph.add(
-          gtsam::BetweenFactor<gtsam::Pose3>(pair.target_id, pair.source_id, relative, noise));
-      }
+      m_graph.add(PlanarAnchorFactor(
+        pair.source_id,
+        gtsam::Vector3(
+          target.t_global.x() + pair.planar_meas.x(), target.t_global.y() + pair.planar_meas.y(),
+          PlanarLoopFactor::wrapAngle(yawOf(target.r_global) + pair.planar_meas.z())),
+        noise));
+      // The height too, when asked for (see resume_loop_z_sigma_m). The source's z has not
+      // moved since makeLoopPair() read it: both run in the same keyframe tick.
+      if (m_config.resume_loop_z_sigma_m > 0.0)
+        m_graph.add(HeightPriorFactor(
+          pair.source_id, m_key_poses[pair.source_id].t_global.z() + pair.registered_dz,
+          robustify(gtsam::noiseModel::Isotropic::Sigma(1, m_config.resume_loop_z_sigma_m))));
     }
     std::vector<LoopPair>().swap(m_cache_pairs);
   }
