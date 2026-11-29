@@ -4,6 +4,9 @@
 #include <string>
 #include <vector>
 
+namespace syncai_mapping
+{
+
 /**
  * sessions.json: beside poses.txt, where each mapping run begins in it (writeKeyframes in
  * map_writer.h has the format and why it exists).
@@ -31,3 +34,5 @@ void writeSessions(
 bool readSessions(
   const std::filesystem::path & path, size_t total, std::vector<size_t> & starts,
   std::string & why);
+
+}  // namespace syncai_mapping

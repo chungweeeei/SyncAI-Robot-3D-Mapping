@@ -5,6 +5,8 @@
 
 #include "syncai_mapping/pgos/scan_context.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 // A sensor-centred, levelled "room": a floor, four walls and a few boxes of

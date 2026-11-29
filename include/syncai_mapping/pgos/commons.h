@@ -4,6 +4,9 @@
 
 #include <Eigen/Eigen>
 
+namespace syncai_mapping
+{
+
 using PointType = pcl::PointXYZI;
 using CloudType = pcl::PointCloud<PointType>;
 
@@ -27,3 +30,5 @@ struct CloudWithPose
   CloudType::Ptr cloud;
   PoseWithTime pose;
 };
+
+}  // namespace syncai_mapping

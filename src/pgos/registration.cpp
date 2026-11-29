@@ -8,6 +8,9 @@
 #include <cmath>
 #include <vector>
 
+namespace syncai_mapping
+{
+
 M3D yawRotation(double yaw)
 {
   return Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
@@ -119,3 +122,5 @@ bool registerAndScore(
   }
   return true;
 }
+
+}  // namespace syncai_mapping

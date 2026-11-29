@@ -9,6 +9,8 @@
 
 #include "syncai_mapping/pgos/last_pose_file.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 namespace fs = std::filesystem;

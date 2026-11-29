@@ -1,13 +1,7 @@
 #include <pcl/common/io.h>
-#include <pcl/exceptions.h>
-#include <pcl/io/pcd_io.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -22,7 +16,6 @@
 #include <vector>
 
 #include "ament_index_cpp/get_package_prefix.hpp"
-#include "nlohmann/json.hpp"
 #include "syncai_mapping/dynamic_removal/edits.hpp"
 #include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
@@ -30,8 +23,6 @@
 #include "syncai_mapping/pgos/last_pose_file.h"
 #include "syncai_mapping/pgos/map_reader.h"
 #include "syncai_mapping/pgos/map_writer.h"
-
-extern char ** environ;
 
 namespace syncai_mapping
 {
@@ -67,7 +58,7 @@ PGONode::PGONode() : Node("pgo_node")
   // net.core.rmem_max, hence the file hand-off below.
   m_map_cloud_pub =
     this->create_publisher<sensor_msgs::msg::PointCloud2>("map_cloud", rclcpp::QoS(1));
-  // ~200 B JSON notice naming the PCD in map_cloud_dir (fields: mapCloudNoticeJson). Latched so a
+  // ~200 B JSON notice naming the PCD in map_cloud_dir (MapCloudHandoff::noticeJson). Latched so a
   // (re)started backend gets the current map at once; the reader must request TRANSIENT_LOCAL
   // too. The empty-map notice replaces it, so a late joiner never learns of a deleted file.
   m_map_cloud_file_pub = this->create_publisher<std_msgs::msg::String>(
@@ -142,7 +133,7 @@ PGONode::~PGONode()
   // Nobody else removes these (the host tmpfs outlives the container).
   clearMapCloudDir();
   // Neither killed nor waited for: the clean is meant to outlive the mapping session.
-  for (const auto & child : m_map_clean_children) {
+  for (const auto & child : m_clean_launcher.children()) {
     RCLCPP_WARN(
       this->get_logger(),
       "[PGONode][map_clean] clean_map pid %d for %s continues detached; its outcome lands in %s",
@@ -150,115 +141,33 @@ PGONode::~PGONode()
   }
 }
 
-// ---- The file hand-off (see the map_cloud_file publisher) ----------------
+// ---- The file hand-off: MapCloudHandoff has the files, the publishers are here ----
 
 void PGONode::setupMapCloudDir()
 {
-  m_map_cloud_dir = m_node_config.map_cloud_dir;
-  std::error_code ec;
-  std::filesystem::create_directories(m_map_cloud_dir, ec);
-  if (ec) {
+  std::string error;
+  if (!m_handoff.setup(m_node_config.map_cloud_dir, error)) {
     // Not fatal: a preview must never take down the TF broadcast.
     RCLCPP_ERROR(
       this->get_logger(),
       "[PGONode] cannot create map_cloud_dir %s (%s); the map_cloud_file "
       "hand-off is disabled for this run",
-      m_map_cloud_dir.c_str(), ec.message().c_str());
-    m_map_cloud_dir_ok = false;
+      m_handoff.dir().c_str(), error.c_str());
     return;
   }
-  m_map_cloud_dir_ok = true;
   // Leftovers of a crash. Only our own files, never the directory.
   clearMapCloudDir();
   RCLCPP_INFO(
     this->get_logger(), "[PGONode] map_cloud merges are handed off as PCD files under %s",
-    m_map_cloud_dir.c_str());
-}
-
-bool PGONode::isMapCloudFile(const std::filesystem::directory_entry & entry)
-{
-  // error_code overload: this also runs from the destructor, where a throw is fatal.
-  std::error_code ec;
-  if (!entry.is_regular_file(ec) || ec) return false;
-  const std::string name = entry.path().filename().string();
-  if (name.rfind("map_cloud_", 0) != 0) return false;
-  const std::string ext = entry.path().extension().string();
-  return ext == ".pcd" || ext == ".tmp";
+    m_handoff.dir().c_str());
 }
 
 // Remove every file this node wrote; failures are only logged.
 void PGONode::clearMapCloudDir()
 {
-  if (!m_map_cloud_dir_ok) return;
-  std::error_code ec;
-  for (const auto & entry : std::filesystem::directory_iterator(m_map_cloud_dir, ec)) {
-    if (!isMapCloudFile(entry)) continue;
-    std::error_code rm_ec;
-    std::filesystem::remove(entry.path(), rm_ec);
-    if (rm_ec) {
-      RCLCPP_WARN(
-        this->get_logger(), "[PGONode] could not remove %s: %s", entry.path().c_str(),
-        rm_ec.message().c_str());
-    }
+  for (const std::string & failure : m_handoff.clear()) {
+    RCLCPP_WARN(this->get_logger(), "[PGONode] could not remove %s", failure.c_str());
   }
-}
-
-// Keep the newest two PCDs by seq and delete the rest and any stray .tmp. Two: the backend may be
-// acting on the notice one behind the latest. Sorted by seq, not "seq - 2", because the empty
-// notice also consumes a seq. The saved map's file is not among them: every notice of the run
-// names it, and only the end of the run (clearMapCloudDir) removes it.
-void PGONode::pruneMapCloudFiles()
-{
-  std::vector<std::pair<uint64_t, std::filesystem::path>> pcds;
-  std::error_code ec;
-  for (const auto & entry : std::filesystem::directory_iterator(m_map_cloud_dir, ec)) {
-    if (!isMapCloudFile(entry)) continue;
-    if (entry.path().extension() == ".tmp") {
-      std::error_code rm_ec;
-      std::filesystem::remove(entry.path(), rm_ec);
-      continue;
-    }
-    const std::string stem = entry.path().stem().string();  // map_cloud_<seq>
-    if (stem.rfind("map_cloud_prior_", 0) == 0) continue;
-    try {
-      pcds.emplace_back(std::stoull(stem.substr(std::string("map_cloud_").size())), entry.path());
-    } catch (const std::exception &) {
-      // Not ours after all (or hand-made); leave it alone.
-    }
-  }
-  std::sort(
-    pcds.begin(), pcds.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-  for (size_t i = 2; i < pcds.size(); ++i) {
-    std::error_code rm_ec;
-    std::filesystem::remove(pcds[i].second, rm_ec);
-  }
-}
-
-// The notice the backend parses (field order fixed by ordered_json):
-//   seq           monotonic within this process, informational (restarts at 1)
-//   path          absolute path of the PCD, "" when the map is empty
-//   points        point count after the voxel filter, 0 when empty
-//   prior_path    a resumed run's saved map, as its own PCD; "" for a run begun empty. The same
-//                 file on every notice of the run, so a reader can skip it once read. `path`
-//                 then holds only what this run added.
-//   prior_points  its point count, 0 with no prior_path
-//   frame_id      map_frame: the points are already global
-//   stamp         the keyframe's time, as in the PointCloud2 header
-std::string PGONode::mapCloudNoticeJson(
-  uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
-  size_t prior_points, const builtin_interfaces::msg::Time & time) const
-{
-  nlohmann::ordered_json j;
-  j["seq"] = seq;
-  j["path"] = path;
-  j["points"] = points;
-  j["prior_path"] = prior_path;
-  j["prior_points"] = prior_points;
-  j["frame_id"] = m_node_config.map_frame;
-  j["stamp"]["sec"] = time.sec;
-  j["stamp"]["nanosec"] = time.nanosec;
-  // `replace`: map_cloud_dir need not be valid UTF-8, and the notice must not throw.
-  return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
 void PGONode::publishMapCloudNotice(
@@ -266,37 +175,18 @@ void PGONode::publishMapCloudNotice(
   size_t prior_points, const builtin_interfaces::msg::Time & time)
 {
   std_msgs::msg::String msg;
-  msg.data = mapCloudNoticeJson(seq, path, points, prior_path, prior_points, time);
+  msg.data = MapCloudHandoff::noticeJson(
+    seq, path, points, prior_path, prior_points, m_node_config.map_frame, time.sec, time.nanosec);
   m_map_cloud_file_pub->publish(msg);
 }
 
-// Every failure is caught here: an exception escaping the worker thread is std::terminate.
-// savePCDFileBinary throws on an empty cloud and on a failed write (ENOSPC included), so callers
-// handle the empty case first.
+// False (logged) on any failure, never a throw: it runs on the merge worker.
 bool PGONode::writeMapCloudFile(const CloudType & cloud, const std::filesystem::path & final_path)
 {
-  const std::filesystem::path tmp_path = final_path.string() + ".tmp";
-  bool ok = false;
-  try {
-    if (pcl::io::savePCDFileBinary(tmp_path.string(), cloud) != 0) {
-      throw std::runtime_error("savePCDFileBinary returned non-zero");
-    }
-    std::filesystem::rename(tmp_path, final_path);  // throws filesystem_error
-    ok = true;
-  } catch (const pcl::IOException & e) {
-    RCLCPP_ERROR(
-      this->get_logger(), "[PGONode] map_cloud file hand-off failed writing %s: %s",
-      tmp_path.c_str(), e.what());
-  } catch (const std::filesystem::filesystem_error & e) {
-    RCLCPP_ERROR(
-      this->get_logger(), "[PGONode] map_cloud file hand-off failed on %s: %s", tmp_path.c_str(),
-      e.what());
-  } catch (const std::exception & e) {
-    RCLCPP_ERROR(this->get_logger(), "[PGONode] map_cloud file hand-off failed: %s", e.what());
-  }
-  std::error_code ec;
-  std::filesystem::remove(tmp_path, ec);
-  return ok;
+  std::string error;
+  if (MapCloudHandoff::write(cloud, final_path, error)) return true;
+  RCLCPP_ERROR(this->get_logger(), "[PGONode] map_cloud file hand-off failed%s", error.c_str());
+  return false;
 }
 
 // Write `map_cloud_<seq>.pcd` and announce it beside the saved map's file, if the run has one.
@@ -308,12 +198,11 @@ void PGONode::writeAndAnnounceMapCloud(
     publishMapCloudNotice(seq, "", 0, m_prior_cloud_path, m_prior_cloud_points, time);
     return;
   }
-  const std::filesystem::path final_path =
-    std::filesystem::path(m_map_cloud_dir) / ("map_cloud_" + std::to_string(seq) + ".pcd");
+  const std::filesystem::path final_path = m_handoff.cloudPath(seq);
   if (!writeMapCloudFile(merged, final_path)) return;
   publishMapCloudNotice(
     seq, final_path.string(), merged.size(), m_prior_cloud_path, m_prior_cloud_points, time);
-  pruneMapCloudFiles();
+  m_handoff.prune();
 }
 
 // Fed by params/mapping_params.yaml plus the launch's robot_id-dependent overrides. A missing key
@@ -653,7 +542,7 @@ void PGONode::publishStatus()
 void PGONode::statusTimerCB()
 {
   publishStatus();
-  // Here because this timer shares saveMapsCB's group, the other writer of m_map_clean_children.
+  // Here because this timer shares saveMapsCB's group, the other user of m_clean_launcher.
   reapMapCleans();
 }
 
@@ -693,8 +582,8 @@ void PGONode::publishLoopMarkers(builtin_interfaces::msg::Time & time)
   edges_marker.color.b = 0.0;
   edges_marker.color.a = 1.0;
 
-  std::vector<KeyPoseWithCloud> & poses = m_pgo->keyPoses();
-  std::vector<std::pair<size_t, size_t>> & pairs = m_pgo->historyPairs();
+  const std::vector<KeyPoseWithCloud> & poses = m_pgo->keyPoses();
+  const std::vector<std::pair<size_t, size_t>> & pairs = m_pgo->historyPairs();
   for (size_t i = 0; i < pairs.size(); i++) {
     size_t i1 = pairs[i].first;
     size_t i2 = pairs[i].second;
@@ -749,8 +638,7 @@ void PGONode::timerCB()
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
   if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
-    m_pgo->keyPoses().back().preview_cloud =
-      voxelized(cp.cloud, m_node_config.map_cloud_resolution);
+    m_pgo->setNewestPreview(voxelized(cp.cloud, m_node_config.map_cloud_resolution));
   }
 
   m_pgo->searchForLoopPairs();
@@ -829,7 +717,7 @@ void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
 {
   // With nobody on either output (backend: file notice; rviz: PointCloud2) the merge is waste.
   const bool want_msg = m_map_cloud_pub->get_subscription_count() > 0;
-  const bool want_file = m_map_cloud_dir_ok && m_map_cloud_file_pub->get_subscription_count() > 0;
+  const bool want_file = m_handoff.ok() && m_map_cloud_file_pub->get_subscription_count() > 0;
   if (!want_msg && !want_file) return;
   if (m_pgo->keyPoses().empty()) return;
 
@@ -911,13 +799,10 @@ void PGONode::mergeAndPublishMapCloud(
     msg.header.stamp = time;
     m_map_cloud_pub->publish(msg);
   }
-  if (m_map_cloud_dir_ok && m_map_cloud_file_pub->get_subscription_count() > 0) {
-    // Named by the seq of the merge that wrote it, so a second resume in this process is a new
-    // path and a reader that skips a path it has read never keeps the first one's map. A failed
-    // write is tried again by the next merge.
+  if (m_handoff.ok() && m_map_cloud_file_pub->get_subscription_count() > 0) {
+    // Once per run (MapCloudHandoff::priorPath); a failed write is tried again by the next merge.
     if (m_prior_merged && !m_prior_merged->empty() && m_prior_cloud_path.empty()) {
-      const std::filesystem::path prior_path = std::filesystem::path(m_map_cloud_dir) /
-                                               ("map_cloud_prior_" + std::to_string(seq) + ".pcd");
+      const std::filesystem::path prior_path = m_handoff.priorPath(seq);
       if (writeMapCloudFile(*m_prior_merged, prior_path)) {
         m_prior_cloud_path = prior_path.string();
         m_prior_cloud_points = m_prior_merged->size();
@@ -1521,7 +1406,7 @@ void PGONode::saveMapsCB(
       }
       // A clean of the previous save here may still be running; its input is being replaced.
       stopMapCleanFor(p_dir);
-      removeMapCleanOutputs(p_dir);
+      MapCleanLauncher::removeOutputs(p_dir);
       RCLCPP_INFO(this->get_logger(), "Patches Path: %s", patches_dir.string().c_str());
     }
     RCLCPP_INFO(this->get_logger(), "SAVE MAP TO %s", map_path.string().c_str());
@@ -1565,15 +1450,8 @@ void PGONode::saveMapsCB(
 
 // ---- The post-save map cleaning ---------------------------------------------
 //
-// clean_map rewrites map.pcd without people and one-off returns (see README, "Cleaning map.pcd").
-// A child process, not a thread:
-//   - Memory: its voxel hash map (hundreds of MB) goes back to the OS at exit, and its
-//     oom_score_adj 500 makes it, not this node, the OOM victim.
-//   - Lifetime: a mode switch SIGHUPs this pane right after a save; POSIX_SPAWN_SETSID gives the
-//     clean its own session so it survives.
-//   - One entry point: the same executable is the by-hand re-clean.
-// posix_spawn, not fork(): a fork()ed multithreaded process may only call async-signal-safe
-// functions before exec.
+// clean_map rewrites map.pcd without people and one-off returns (see README, "Cleaning map.pcd"),
+// as a child process of its own session: MapCleanLauncher has why and how.
 std::string PGONode::startMapClean(
   const std::filesystem::path & map_dir, bool have_patches, bool octomap)
 {
@@ -1626,33 +1504,13 @@ std::string PGONode::startMapClean(
   args.insert(
     args.end(),
     {"--nice", std::to_string(m_node_config.map_clean_nice), "--started-at", started_at});
-  std::vector<char *> argv;
-  for (auto & a : args) argv.push_back(a.data());
-  argv.push_back(nullptr);
-
-  // SETSIGDEF also resets signals IGNORED here (exec keeps those); SETSIGMASK clears this
-  // thread's blocked set.
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  sigset_t defaults, none;
-  sigemptyset(&defaults);
-  for (const int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGCHLD}) {
-    sigaddset(&defaults, sig);
-  }
-  sigemptyset(&none);
-  posix_spawnattr_setsigdefault(&attr, &defaults);
-  posix_spawnattr_setsigmask(&attr, &none);
-  posix_spawnattr_setflags(
-    &attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
   pid_t pid = 0;
   // stdout / stderr inherited: progress lands in this pane's log while the pane lives.
-  const int rc = posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv.data(), environ);
-  posix_spawnattr_destroy(&attr);
+  const int rc = m_clean_launcher.spawn(args, map_dir, pid);
   if (rc != 0) {
     return failMapClean(
       map_dir, started_at, std::string("cannot start clean_map: ") + std::strerror(rc));
   }
-  m_map_clean_children.push_back({pid, map_dir, std::chrono::steady_clock::now()});
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode][map_clean] clean_map pid %d started for %s (voxel %.3f m, nice %d); outcome in %s",
@@ -1680,81 +1538,49 @@ std::string PGONode::failMapClean(
 
 void PGONode::reapMapCleans()
 {
-  for (auto it = m_map_clean_children.begin(); it != m_map_clean_children.end();) {
-    int st = 0;
-    const pid_t r = waitpid(it->pid, &st, WNOHANG);
-    if (r == 0) {
-      ++it;
-      continue;
+  using Kind = MapCleanLauncher::Outcome::Kind;
+  const char * sidecar = dynamic_removal::recipe::kSidecarFile;
+  for (const MapCleanLauncher::Outcome & o : m_clean_launcher.reap()) {
+    const int pid = o.child.pid;
+    const char * dir = o.child.dir.c_str();
+    switch (o.kind) {
+      case Kind::kLost:
+        // ECHILD: something set SIGCHLD to SIG_IGN here. The sidecar still has the outcome.
+        RCLCPP_WARN(
+          this->get_logger(),
+          "[PGONode][map_clean] cannot wait for clean_map pid %d (%s); see %s in %s", pid,
+          std::strerror(o.code), sidecar, dir);
+        break;
+      case Kind::kFinished:
+        RCLCPP_INFO(
+          this->get_logger(), "[PGONode][map_clean] clean_map pid %d finished %s in %.0f s", pid,
+          dir, o.seconds);
+        break;
+      case Kind::kExited:
+        RCLCPP_ERROR(
+          this->get_logger(),
+          "[PGONode][map_clean] clean_map pid %d exited %d after %.0f s; %s in %s has the reason",
+          pid, o.code, o.seconds, sidecar, dir);
+        break;
+      case Kind::kSignalled:
+        RCLCPP_ERROR(
+          this->get_logger(),
+          "[PGONode][map_clean] clean_map pid %d killed by signal %d after %.0f s (OOM?); %s in "
+          "%s is left at converting",
+          pid, o.code, o.seconds, sidecar, dir);
+        break;
     }
-    const double secs =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - it->started).count();
-    if (r < 0) {
-      // ECHILD: something set SIGCHLD to SIG_IGN here. The sidecar still has the outcome.
-      RCLCPP_WARN(
-        this->get_logger(),
-        "[PGONode][map_clean] cannot wait for clean_map pid %d (%s); see %s in %s", it->pid,
-        std::strerror(errno), dynamic_removal::recipe::kSidecarFile, it->dir.c_str());
-    } else if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-      RCLCPP_INFO(
-        this->get_logger(), "[PGONode][map_clean] clean_map pid %d finished %s in %.0f s", it->pid,
-        it->dir.c_str(), secs);
-    } else if (WIFEXITED(st)) {
-      RCLCPP_ERROR(
-        this->get_logger(),
-        "[PGONode][map_clean] clean_map pid %d exited %d after %.0f s; %s in %s has the reason",
-        it->pid, WEXITSTATUS(st), secs, dynamic_removal::recipe::kSidecarFile, it->dir.c_str());
-    } else {
-      RCLCPP_ERROR(
-        this->get_logger(),
-        "[PGONode][map_clean] clean_map pid %d killed by signal %d after %.0f s (OOM?); %s in "
-        "%s is left at converting",
-        it->pid, WIFSIGNALED(st) ? WTERMSIG(st) : 0, secs, dynamic_removal::recipe::kSidecarFile,
-        it->dir.c_str());
-    }
-    it = m_map_clean_children.erase(it);
   }
 }
 
 void PGONode::stopMapCleanFor(const std::filesystem::path & map_dir)
 {
-  std::error_code ec;
-  const auto target = std::filesystem::weakly_canonical(map_dir, ec);
-  for (const auto & child : m_map_clean_children) {
-    std::error_code cec;
-    if (std::filesystem::weakly_canonical(child.dir, cec) != target) continue;
-    // Not yet reaped, so the pid cannot have been recycled.
-    if (kill(child.pid, SIGTERM) == 0) {
-      RCLCPP_WARN(
-        this->get_logger(),
-        "[PGONode][map_clean] a new save into %s: stopping clean_map pid %d, which was "
-        "cleaning the previous one",
-        map_dir.c_str(), child.pid);
-    }
-  }
-}
-
-void PGONode::removeMapCleanOutputs(const std::filesystem::path & map_dir)
-{
-  std::error_code ec;
-  std::filesystem::remove(map_dir / dynamic_removal::recipe::kSidecarFile, ec);
-  // A killed clean's half-written map.pcd (map.pcd itself is rewritten by the save, through its
-  // own map.pcd.save.tmp).
-  std::filesystem::remove(dynamic_removal::tmpPath(map_dir, dynamic_removal::kMapFile), ec);
-  // An old octomap.bt would describe the previous run, and so would the copy
-  // apply_octomap_edits set aside before patching it. octomap_edits.json
-  // stays, like keepout.json: hand-marked, and the operator's to redraw.
-  std::filesystem::remove(map_dir / dynamic_removal::kOctomapFile, ec);
-  std::filesystem::remove(dynamic_removal::tmpPath(map_dir, dynamic_removal::kOctomapFile), ec);
-  std::filesystem::remove(map_dir / dynamic_removal::edits::kRawOctomapFile, ec);
-  // The sidecar's per-process `map_clean.recipe.json.<pid>.tmp`.
-  const std::string prefix = std::string(dynamic_removal::recipe::kSidecarFile) + ".";
-  for (const auto & entry : std::filesystem::directory_iterator(map_dir, ec)) {
-    const std::string name = entry.path().filename().string();
-    if (name.rfind(prefix, 0) == 0 && entry.path().extension() == ".tmp") {
-      std::error_code rm_ec;
-      std::filesystem::remove(entry.path(), rm_ec);
-    }
+  for (const pid_t pid : m_clean_launcher.stopFor(map_dir)) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "[PGONode][map_clean] a new save into %s: stopping clean_map pid %d, which was "
+      "cleaning the previous one",
+      map_dir.c_str(), pid);
   }
 }
 

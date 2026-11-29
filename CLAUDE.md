@@ -41,7 +41,11 @@ there. Three executables:
   patched map needs its session restarted.
 
 Each executable's `main` is a thin entry point in `src/apps/<executable>.cpp`; the logic lives in
-the libraries (`pgo_node_impl.cpp` + `pgos/`, `dynamic_removal/`), which the tests link.
+the libraries, which the tests link. `pgo_node` is `pgo_node_impl.cpp` (the ROS shell: parameters,
+intake, the run's state machine, the services) over three ROS-free parts: `pgos/` (the pose
+graph, in `namespace syncai_mapping`), `map_cloud_handoff.*` (the "map so far" files and their
+notice) and `map_clean_launcher.*` (the `clean_map` processes it spawns). `dynamic_removal/` is
+the cleaning itself; `remover.cpp`'s `Clean` runs it pass by pass.
 
 `README.md` is the authoritative behaviour reference (the run lifecycle, threading, loop
 verification, cleaning `map.pcd`, gotchas). Read the relevant section before changing behaviour.

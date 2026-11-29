@@ -14,6 +14,8 @@
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "synthetic_hall.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 using namespace synthetic_hall;

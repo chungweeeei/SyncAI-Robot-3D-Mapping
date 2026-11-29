@@ -7,6 +7,9 @@
 
 #include "syncai_mapping/pgos/planar_loop_factor.h"
 
+namespace syncai_mapping
+{
+
 /**
  * The unary twin of PlanarLoopFactor: one keyframe's world x / y and yaw held to a fixed
  * measurement, for a resumed run (PoseGraphOptimizer::loadPrior), where the other end of the
@@ -105,3 +108,5 @@ public:
 private:
   double m_z;
 };
+
+}  // namespace syncai_mapping

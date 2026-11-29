@@ -4,6 +4,9 @@
 #include "syncai_mapping/pgos/angles.h"
 #include "syncai_mapping/pgos/commons.h"
 
+namespace syncai_mapping
+{
+
 // Registering one cloud onto another and judging the result: the part of loop verification that
 // does not know what a keyframe is. PoseGraphOptimizer::verifyCandidate wraps it with the graph's
 // own gate (drift against the path travelled); SessionAligner uses it to place a resumed run in
@@ -74,3 +77,5 @@ bool registerAndScore(
   GicpRegistration & fine, GicpRegistration & coarse, const CloudType::Ptr & source,
   const CloudType::Ptr & target, bool coarse_first, const RegistrationGates & gates,
   RegistrationReport & report, M4D & transform);
+
+}  // namespace syncai_mapping

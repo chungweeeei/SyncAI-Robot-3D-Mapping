@@ -10,6 +10,8 @@
 
 #include "syncai_mapping/pgos/commons.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace synthetic_hall
 {
 constexpr double kSensorHeight = 0.5;

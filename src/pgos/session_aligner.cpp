@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <unordered_set>
 
+namespace syncai_mapping
+{
+
 namespace
 {
 // The coarse score: a scan point counts when it lands in an occupied cell of the saved map or in
@@ -378,3 +381,5 @@ SessionAlignResult SessionAligner::align(
   result.tilt_residual_deg = best_attempt.tilt_residual_deg;
   return result;
 }
+
+}  // namespace syncai_mapping

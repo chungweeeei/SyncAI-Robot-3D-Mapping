@@ -5,6 +5,9 @@
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/registration.h"
 
+namespace syncai_mapping
+{
+
 /**
  * Where a new run stands in a saved map: the map <- odom transform resume_mapping needs before
  * its first keyframe, since nothing can seed Point-LIO with a pose (its odometry frame begins at
@@ -150,3 +153,5 @@ private:
   GicpRegistration m_gicp;
   GicpRegistration m_gicp_coarse;
 };
+
+}  // namespace syncai_mapping

@@ -22,6 +22,9 @@
 #include "syncai_mapping/pgos/registration.h"
 #include "syncai_mapping/pgos/scan_context.h"
 
+namespace syncai_mapping
+{
+
 // A keyframe of the run, or one loaded from a saved map (PoseGraphOptimizer::loadPrior). A loaded
 // one has only its global pose and its clouds: the LIO pose, stamp and path length were never
 // saved, keep the defaults below and are never read (see isPrior()).
@@ -253,8 +256,15 @@ public:
   const std::vector<LoopCandidateReport> & lastCandidates() const { return m_last_candidates; }
   // Extra iSAM2 update() steps the last smoothAndUpdate() took to settle a loop (0 without one).
   int lastLoopIterations() const { return m_last_loop_iterations; }
-  std::vector<std::pair<size_t, size_t>> & historyPairs() { return m_history_pairs; }
-  std::vector<KeyPoseWithCloud> & keyPoses() { return m_key_poses; }
+  // Read-only: a keyframe's pose is this class's to write, and a loaded one's is nobody's.
+  const std::vector<std::pair<size_t, size_t>> & historyPairs() const { return m_history_pairs; }
+  const std::vector<KeyPoseWithCloud> & keyPoses() const { return m_key_poses; }
+  // The one thing a caller adds to a keyframe after addKeyPose(): the newest one's preview
+  // cloud (KeyPoseWithCloud::preview_cloud), which is pgo_node's, at its own resolution.
+  void setNewestPreview(const CloudType::Ptr & preview)
+  {
+    m_key_poses.back().preview_cloud = preview;
+  }
 
   M3D offsetR() { return m_r_offset; }
   V3D offsetT() { return m_t_offset; }
@@ -314,3 +324,5 @@ private:
   std::vector<LoopCandidateReport> m_last_candidates;
   int m_last_loop_iterations = 0;
 };
+
+}  // namespace syncai_mapping

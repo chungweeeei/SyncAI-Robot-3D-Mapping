@@ -2,6 +2,9 @@
 #include <Eigen/Core>
 #include <cmath>
 
+namespace syncai_mapping
+{
+
 // The two angle helpers everything planar here shares: the loop factors (GTSAM only), the
 // registration and the session alignment (PCL, small_gicp). Eigen and nothing else, so the
 // factor headers can include it without the point cloud libraries.
@@ -19,3 +22,5 @@ inline double yawOf(const Eigen::Matrix3d & r)
 {
   return std::atan2(r(1, 0), r(0, 0));
 }
+
+}  // namespace syncai_mapping

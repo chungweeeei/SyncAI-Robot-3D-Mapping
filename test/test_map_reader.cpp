@@ -14,6 +14,8 @@
 #include "syncai_mapping/pgos/map_reader.h"
 #include "syncai_mapping/pgos/map_writer.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 namespace fs = std::filesystem;

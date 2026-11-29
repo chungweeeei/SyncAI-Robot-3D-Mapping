@@ -34,6 +34,8 @@
 #include "syncai_mapping/dynamic_removal/remover.hpp"
 #include "syncai_mapping/pgos/sessions.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 

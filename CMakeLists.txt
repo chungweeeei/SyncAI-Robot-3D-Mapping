@@ -141,6 +141,24 @@ target_link_libraries(pgos PUBLIC
 # The localizer's last pose file (last_pose_file).
 target_link_libraries(pgos PRIVATE nlohmann_json::nlohmann_json)
 
+# The two parts of pgo_node that need no ROS, each a library so its unit test
+# links it: the "map so far" hand-off's files and notice (PCL and JSON), and
+# the clean_map processes the node starts (POSIX only).
+add_library(map_cloud_handoff STATIC src/map_cloud_handoff.cpp)
+target_include_directories(map_cloud_handoff PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>
+  ${EIGEN3_INCLUDE_DIR}
+  ${PCL_INCLUDE_DIRS})
+target_link_libraries(map_cloud_handoff
+  PUBLIC ${PCL_LIBRARIES}
+  PRIVATE nlohmann_json::nlohmann_json)
+
+add_library(map_clean_launcher STATIC src/map_clean_launcher.cpp)
+target_include_directories(map_clean_launcher PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+
 add_executable(pgo_node
   src/apps/pgo_node.cpp
   src/pgo_node_impl.cpp
@@ -149,7 +167,8 @@ ament_target_dependencies(pgo_node ${SYNCAI_MAPPING_DEPS} ament_index_cpp)
 target_link_libraries(pgo_node
   pgos
   dynamic_removal_recipe
-  nlohmann_json::nlohmann_json
+  map_cloud_handoff
+  map_clean_launcher
 )
 
 install(TARGETS pgo_node clean_map apply_octomap_edits
@@ -198,6 +217,11 @@ if(BUILD_TESTING)
   # a resumed map.
   ament_add_gtest(test_map_clean test/test_map_clean.cpp TIMEOUT 300)
   target_link_libraries(test_map_clean dynamic_removal)
+  ament_add_gtest(test_map_cloud_handoff test/test_map_cloud_handoff.cpp)
+  target_link_libraries(test_map_cloud_handoff map_cloud_handoff nlohmann_json::nlohmann_json)
+  # Spawns /bin/sh children and reaps them.
+  ament_add_gtest(test_map_clean_launcher test/test_map_clean_launcher.cpp)
+  target_link_libraries(test_map_clean_launcher map_clean_launcher)
   ament_add_gtest(test_recipe test/test_recipe.cpp)
   target_link_libraries(test_recipe dynamic_removal_recipe nlohmann_json::nlohmann_json)
 endif()

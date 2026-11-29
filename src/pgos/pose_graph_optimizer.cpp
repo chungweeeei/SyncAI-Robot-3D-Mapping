@@ -6,6 +6,9 @@
 
 #include "syncai_mapping/pgos/registration.h"
 
+namespace syncai_mapping
+{
+
 namespace
 {
 // Scan Context: candidates kept by the ring-key preselection.
@@ -558,3 +561,5 @@ void PoseGraphOptimizer::smoothAndUpdate()
   m_r_offset = last_item.r_global * last_item.r_local.transpose();
   m_t_offset = last_item.t_global - m_r_offset * last_item.t_local;
 }
+
+}  // namespace syncai_mapping

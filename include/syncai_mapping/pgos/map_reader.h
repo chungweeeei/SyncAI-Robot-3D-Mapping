@@ -5,6 +5,9 @@
 
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 
+namespace syncai_mapping
+{
+
 /**
  * A map directory read back as keyframes, for resume_mapping: what save_maps wrote with
  * save_patches (see writeKeyframes in map_writer.h), and nothing else of it. map.pcd is not read
@@ -36,3 +39,5 @@ struct SavedMap
  * number of resume + save rounds unchanged and its quaternion to the last digit.
  */
 SavedMap readSavedMap(const std::filesystem::path & dir);
+
+}  // namespace syncai_mapping

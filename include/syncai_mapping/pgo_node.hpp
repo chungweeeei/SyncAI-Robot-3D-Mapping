@@ -43,6 +43,8 @@
 #include "syncai_common/srv/save_maps.hpp"
 #include "syncai_common/srv/start_mapping.hpp"
 #include "syncai_mapping/dynamic_removal/remover.hpp"
+#include "syncai_mapping/map_clean_launcher.hpp"
+#include "syncai_mapping/map_cloud_handoff.hpp"
 #include "syncai_mapping/pgos/commons.h"
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/session_aligner.h"
@@ -151,14 +153,10 @@ public:
   PGONode();
   ~PGONode();
 
-  // ---- The file hand-off (see the map_cloud_file publisher) ----------------
+private:
+  // ---- The file hand-off: MapCloudHandoff has the files, the publishers are here ----
   void setupMapCloudDir();
-  static bool isMapCloudFile(const std::filesystem::directory_entry & entry);
   void clearMapCloudDir();
-  void pruneMapCloudFiles();
-  std::string mapCloudNoticeJson(
-    uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
-    size_t prior_points, const builtin_interfaces::msg::Time & time) const;
   void publishMapCloudNotice(
     uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
     size_t prior_points, const builtin_interfaces::msg::Time & time);
@@ -199,9 +197,6 @@ public:
   // SIGTERM any clean still running on map_dir before a new save replaces its input. Not waited
   // for; clean_map's poses.txt fingerprint keeps it from renaming over the new save.
   void stopMapCleanFor(const std::filesystem::path & map_dir);
-  // Remove an earlier save's sidecar, octomap.bt and the clean's .tmp files: their input
-  // (patches/, poses.txt) is about to be replaced.
-  static void removeMapCleanOutputs(const std::filesystem::path & map_dir);
 
   // 50 ms timer: keyframe selection, loop search, smoothing, TF, outputs.
   void timerCB();
@@ -231,16 +226,9 @@ public:
     const std::shared_ptr<syncai_common::srv::SaveMaps::Request> request,
     std::shared_ptr<syncai_common::srv::SaveMaps::Response> response);
 
-private:
-  // Cleans spawned and not yet reaped. Touched only by saveMapsCB and statusTimerCB (same default
-  // MutuallyExclusive group, so no lock) and the destructor, which only logs them.
-  struct MapCleanChild
-  {
-    pid_t pid;
-    std::filesystem::path dir;
-    std::chrono::steady_clock::time_point started;
-  };
-  std::vector<MapCleanChild> m_map_clean_children;
+  // The cleans spawned and not yet reaped. Touched only by saveMapsCB and statusTimerCB (same
+  // default MutuallyExclusive group, so no lock) and the destructor, which only logs them.
+  MapCleanLauncher m_clean_launcher;
   // One start / resume / reset in flight, from its first check to its return. It claims
   // m_transitioning (a second one is refused, not queued), pauses the run, and on the way out,
   // whichever way that is, an early return or an exception, undoes what was not committed: the
@@ -305,11 +293,11 @@ private:
   double m_last_map_cloud_time = 0.0;
   std::thread m_map_cloud_thread;
   // The file hand-off. m_map_cloud_seq is touched only under m_pgo_mutex; the worker gets a copy.
-  // dir_ok false: the directory could not be created, file output is off (PointCloud2 unaffected).
+  // m_handoff.ok() false: the directory could not be created, file output is off (PointCloud2
+  // unaffected).
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr m_map_cloud_file_pub;
   uint64_t m_map_cloud_seq = 0;
-  std::string m_map_cloud_dir;
-  bool m_map_cloud_dir_ok = false;
+  MapCloudHandoff m_handoff;
   // A resumed run's saved map, merged once and handed off as its own file (prior_path in the
   // notice): its keyframes are frozen, so the merge cannot change during the run. Touched only by
   // the merge worker, and by stopRunLocked after it has joined the worker.

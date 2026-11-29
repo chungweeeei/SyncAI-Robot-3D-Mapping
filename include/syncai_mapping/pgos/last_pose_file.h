@@ -3,6 +3,9 @@
 #include <optional>
 #include <string>
 
+namespace syncai_mapping
+{
+
 /**
  * The pose syncai_localizer last saved (SyncAI-Robot-Workspace, localizers/last_pose_store.h):
  * `config/state/<robot_id>/last_pose.json`, written during navigation from every trusted
@@ -34,3 +37,5 @@ struct LastPoseFile
 // ground_z / yaw: a truncated file must never become a hint. The same rules as the localizer's
 // loadLastPose.
 std::optional<LastPoseFile> readLastPoseFile(const std::filesystem::path & path, std::string & why);
+
+}  // namespace syncai_mapping

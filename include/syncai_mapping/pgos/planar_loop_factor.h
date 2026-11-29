@@ -8,6 +8,9 @@
 
 #include "syncai_mapping/pgos/angles.h"
 
+namespace syncai_mapping
+{
+
 /**
  * Loop-closure factor on what a loop is trusted for only: the world-frame x / y offset and the
  * yaw difference between target (old) and source (new) keyframes. z / roll / pitch are not in the
@@ -32,7 +35,10 @@ public:
   {
   }
 
-  static double yawOf(const gtsam::Pose3 & p) { return ::yawOf(p.rotation().matrix()); }
+  static double yawOf(const gtsam::Pose3 & p)
+  {
+    return syncai_mapping::yawOf(p.rotation().matrix());
+  }
 
   // What the two poses currently say, in the measurement's parametrisation.
   static gtsam::Vector3 planarDelta(const gtsam::Pose3 & target, const gtsam::Pose3 & source)
@@ -75,3 +81,5 @@ public:
 private:
   gtsam::Vector3 m_meas;
 };
+
+}  // namespace syncai_mapping

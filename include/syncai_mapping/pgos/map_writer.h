@@ -5,6 +5,9 @@
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/sessions.h"
 
+namespace syncai_mapping
+{
+
 /**
  * Writes every keyframe's body cloud, in its global pose, as one binary PCD at `path`: the same
  * bytes pcl::io::savePCDFileBinary writes for the merged cloud, without ever holding the merge.
@@ -48,3 +51,5 @@ void writeMergedMapPcd(
 void writeKeyframes(
   const std::filesystem::path & dir, const std::vector<KeyPoseWithCloud> & key_poses,
   const std::vector<size_t> & session_starts);
+
+}  // namespace syncai_mapping
