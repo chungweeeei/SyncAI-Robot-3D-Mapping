@@ -755,8 +755,8 @@ void PGONode::mergeAndPublishMapCloud(
 {
   // Stacked from the per-keyframe previews, already at map_cloud_resolution, and re-voxelised
   // whenever the stack passes kMergeVoxelEvery points: the merge stays the size of the place, not
-  // of the run. It used to stack every dense keyframe first, a second full copy of the run every
-  // map_cloud_pub_period, overlapping a save's. A voxel of voxels is not bit-identical to one
+  // of the run (stacking the dense keyframes first is a second full copy of the run every
+  // map_cloud_pub_period, overlapping a save's). A voxel of voxels is not bit-identical to one
   // pass over the dense clouds (the centroids shift by a fraction of a voxel); it is a preview.
   constexpr size_t kMergeVoxelEvery = 2'000'000;
   const double res = m_node_config.map_cloud_resolution;

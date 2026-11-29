@@ -1,179 +1,148 @@
-# pgo_node parameters (syncai_mapping) every robot model shares. README's
-# parameter tables have the rationale.
+# pgo_node parameters (syncai_mapping) every robot model shares: what each one
+# is, and its unit. Why a value is what it is lives in one place, beside the
+# code that reads it: PoseGraphOptimizerConfig (pgos/pose_graph_optimizer.h),
+# SessionAlignerConfig (pgos/session_aligner.h), dynamic_removal::Params
+# (dynamic_removal/remover.hpp) and NodeConfig (pgo_node.hpp). The README's
+# parameter tables list them all.
 #
-# What belongs to one kind of robot's body is in params/models/<robot_model>.yaml,
-# which the launch loads after this file (robot_model from the system INI, g23
-# when absent) and without which it refuses to start, as syncai_driver_manager's
-# launch does: map_clean_min_range, map_clean_lidar_height and
-# map_clean_track_clear_height. Every model's file sets all three: they have no
-# default in the node, which refuses to start without one of them.
+# The robot's body (map_clean_min_range, map_clean_lidar_height,
+# map_clean_track_clear_height) is in params/models/<robot_model>.yaml, which
+# the launch loads after this file (robot_model from the system INI, g23 when
+# absent). Those three have no default in the node, which refuses to start
+# without one of them.
 #
-# Loaded by mapping.launch.py; `/**/pgo_node:` keeps the file namespace-independent
-# (the node runs at /<robot_id>/pgo). Inputs, frames and the LIO reset service are
-# derived from that namespace, not set here. The launch overrides map_cloud_dir
-# (appends /<robot_id>) and start_on_launch.
+# `/**/pgo_node:` keeps the file namespace-independent (the node runs at
+# /<robot_id>/pgo). Inputs, frames and the LIO reset service are derived from
+# that namespace, not set here. The launch overrides map_cloud_dir (appends
+# /<robot_id>) and start_on_launch.
 #
-# Types matter: tuning values are doubles (always with a decimal point) except the
-# keys marked `# int`. A wrong type kills the node at startup with
+# Types matter: a double always has a decimal point; the keys marked `# int`
+# are integers. A wrong type kills the node at startup with
 # InvalidParameterTypeException.
 #
-# Read once at startup (and copied again on reset_mapping): `ros2 param set` does nothing.
+# Read once at startup (and copied again on reset_mapping): `ros2 param set`
+# does nothing.
 /**/pgo_node:
   ros__parameters:
-    # Keyframe selection: a new keyframe every 10 deg or 0.5 m of travel.
+    # ---- Keyframes: a new one every this much turning or travel ----
     keyframe_delta_deg: 10.0
     keyframe_delta_m: 0.5
-    # Loop closure: radius search over keyframes >= loop_time_tresh s apart,
-    # GICP against a +-loop_submap_half_range keyframe submap; rejected above
-    # loop_score_tresh (mean squared distance over the overlap).
-    loop_search_radius: 1.0
-    loop_time_tresh: 60.0
-    loop_score_tresh: 0.15
-    # Max GICP correspondence distance, m (the fork's 10 let far,
-    # non-overlapping points steer the alignment).
-    loop_gicp_max_corr_dist: 1.0
+
+    # ---- Loop closure ----
+    loop_search_radius: 1.0        # m, radius search over past keyframes
+    loop_time_tresh: 60.0          # s, a candidate must be at least this old
+    loop_score_tresh: 0.15         # max mean squared distance over the overlap
+    loop_gicp_max_corr_dist: 1.0   # m, max GICP correspondence distance
     loop_gicp_num_threads: 4       # int
     loop_gicp_num_neighbors: 20    # int
-    # A loop edge is on world-frame x / y / yaw only (PlanarLoopFactor); z /
-    # roll / pitch are left to the odometry.
-    # Loop yaw sigma, deg. <= 0 = variance = fitness, which the odometry edges
-    # outvote.
+    # The loop edge is on world x / y / yaw only. <= 0 = variance = fitness.
     loop_noise_yaw_sigma_deg: 1.5
-    # Loop x / y sigma, m. <= 0 = variance = fitness.
     loop_noise_xy_sigma_m: 0.05
-    # Per-keyframe roll / pitch prior to Point-LIO's gravity-aligned value, deg.
-    # Without it a yaw correction leaks into pitch and the chain climbs or sinks.
-    # <= 0 = off.
+    # Per-keyframe roll / pitch prior to Point-LIO's value, deg. <= 0 = off.
     keyframe_tilt_sigma_deg: 0.5
-    loop_submap_half_range: 5     # int
-    loop_submap_resolution: 0.1   # m
-    loop_search_period: 5.0       # s between loop searches
-    # Robust kernel on loop factors: huber / cauchy / none. Scale in sigmas;
-    # a correct loop settles near 3, so 5 only bounds a wrong one.
+    loop_submap_half_range: 5      # int, keyframes either side in the GICP submap
+    loop_submap_resolution: 0.1    # m
+    loop_search_period: 5.0        # s between loop searches
+    # Robust kernel on loop factors: huber / cauchy / none; scale in sigmas.
     loop_robust_kernel: huber
     loop_robust_kernel_scale: 5.0
-    # Post-GICP gates over the overlap (source points within
-    # loop_gicp_max_corr_dist): its share of the scan, and the share of it
-    # within loop_inlier_dist (m). Candidates are logged as
-    # "[PGONode][loop] candidate ..."; calibrate on a replay.
-    loop_inlier_dist: 0.2
-    loop_min_overlap_ratio: 0.3
-    loop_min_inlier_ratio: 0.6
-    # Corridor degeneracy gate (min / max eigenvalue of the x / y information,
-    # logged as "xy info"). <= 0 = off until calibrated.
+    # Gates after GICP, over the overlap (source points within
+    # loop_gicp_max_corr_dist). Every candidate is logged as
+    # "[PGONode][loop] candidate ..."; calibrate from those on a replay.
+    loop_inlier_dist: 0.2          # m
+    loop_min_overlap_ratio: 0.3    # overlap / scan
+    loop_min_inlier_ratio: 0.6     # inliers / overlap
+    # Corridor degeneracy gate (logged as "xy info"). <= 0 = off, until
+    # calibrated.
     loop_min_xy_info_ratio: 0.0
     # Max loop correction as a fraction of the path between its two keyframes
-    # (floored at loop_search_radius); rejects look-alike places. <= 0 = off.
+    # (floored at loop_search_radius). <= 0 = off.
     loop_max_drift_ratio: 0.05
-    # Radius search reach. true: per candidate, the drift gate's bound above,
-    # capped at loop_search_radius + 3 * loop_gicp_max_corr_dist (what the
-    # coarse GICP stage can pull in); farther candidates go coarse to fine.
-    # false: loop_search_radius only, so drift beyond 1 m never closes a loop.
+    # true: the radius search reaches as far as the drift gate allows (capped
+    # at loop_search_radius + 3 * loop_gicp_max_corr_dist). false:
+    # loop_search_radius only.
     loop_radius_drift_scaled: true
-    loop_max_candidates: 3        # int; radius candidates verified per search
+    loop_max_candidates: 3         # int; radius candidates verified per search
     # Scan Context: global candidates when the radius search accepts nothing.
     # Off until validated on this site's replays (indoor look-alikes).
     loop_sc_enabled: false
-    loop_sc_max_range: 20.0       # m, descriptor radius
-    loop_sc_dist_tresh: 0.2       # descriptor distance; lower = stricter
+    loop_sc_max_range: 20.0        # m, descriptor radius
+    loop_sc_dist_tresh: 0.2        # descriptor distance; lower = stricter
 
-    # resume_mapping: a saved map loaded and held fixed, the new run placed in
-    # its frame. See README "Resuming a saved map". Every value below is a first
-    # guess, to be calibrated from the "[resumeMappingCB] candidate" lines.
+    # ---- resume_mapping (README, "Resuming a saved map") ----
+    # Every value below is a first guess, to be calibrated from the
+    # "[resumeMappingCB] candidate" lines. The alignment registers with the
+    # loop_gicp_* / loop_submap_resolution / loop_inlier_dist /
+    # loop_min_overlap_ratio / loop_score_tresh values above.
     #
-    # The alignment's scans: after the LIO reset the first resume_align_skip_scans
-    # pairs are passed over (pointlio is still settling), the next
-    # resume_align_scans are accumulated, and the whole wait gives up after
-    # resume_align_timeout_sec.
-    resume_align_scans: 10          # int
-    resume_align_skip_scans: 5      # int
+    # The alignment's scans: skipped, then accumulated, within the timeout.
+    resume_align_scans: 10               # int
+    resume_align_skip_scans: 5           # int
     resume_align_timeout_sec: 15.0
-    # The alignment registers with the loop_gicp_* / loop_submap_resolution /
-    # loop_inlier_dist / loop_min_overlap_ratio / loop_score_tresh values above;
-    # its own gates are stricter than a loop's, since it places the whole run.
     resume_min_inlier_ratio: 0.75        # inliers / overlap points
     resume_min_scan_inlier_ratio: 0.3    # inliers / all scan points
-    # Roll / pitch the registration asks for is kept: two runs level themselves
-    # a fraction of a degree apart (0.76 deg on robot01, 2026-11-20), and the
-    # new one takes the saved map's up. More of it than this refuses the resume
-    # as a registration gone wrong, deg.
+    # The most the two runs' ups may differ before the resume is refused, deg.
     resume_max_tilt_deg: 3.0
-    # A resume WITHOUT a hint first tries the pose the nav session's localizer
-    # last saved (config/state/<robot_id>/last_pose.json, the path set by the
-    # launch), when that file is for the map being resumed: after "navigate,
-    # switch to mapping, resume" the robot stands where it says. It must
-    # register within this of that pose (m, deg) -- tighter than a caller's
-    # hint, which is an estimate -- or the whole map is searched as without
-    # the file. false = always search.
+    # Without a hint: first try the localizer's last pose (the launch sets the
+    # file), and the robot must register within this of it. false = always
+    # search the whole map.
     resume_use_last_pose: true
     resume_last_pose_radius_m: 1.0
     resume_last_pose_yaw_deg: 20.0
-    # Saved keyframes within this of a candidate are its registration target, m;
+    # Saved keyframes within this of a candidate are its registration target;
     # the z band also selects the storey a hint's z names.
     resume_target_radius_m: 12.0
     resume_target_z_band_m: 1.5
-    # With a hint: candidates within this of it, m / deg.
+    # With a hint: candidates within this of it.
     resume_hint_radius_m: 3.0
     resume_hint_yaw_deg: 45.0
-    # Without: saved keyframe positions thinned to this spacing, over a yaw
-    # sweep in these steps; the best resume_max_registrations distinct ones are
-    # registered, within resume_search_timeout_sec.
+    # Without: candidate spacing and yaw step of the search, how many of the
+    # best are registered, and for how long.
     resume_candidate_spacing_m: 1.0
     resume_yaw_step_deg: 15.0
-    resume_max_registrations: 10    # int
+    resume_max_registrations: 10         # int
     resume_search_timeout_sec: 10.0
-    # A second place registering at least this well (relative to the best)
-    # refuses the search as ambiguous.
+    # A second place registering this well, relative to the best, refuses the
+    # search as ambiguous.
     resume_ambiguity_ratio: 0.9
     # How firmly the run's first keyframe is held where the alignment put it.
     resume_anchor_xy_sigma_m: 0.02
     resume_anchor_yaw_sigma_deg: 0.2
     resume_anchor_z_sigma_m: 0.02
-    # World-z sigma of a loop against a saved keyframe, m. <= 0 = off: such a
-    # loop is planar like any other, and a run levelled a little differently
-    # from the saved map keeps its slope. Off until the "registered dz" in the
-    # loop log has been looked at on a replay.
+    # World-z sigma of a loop against a saved keyframe, m. <= 0 = off, until
+    # the "registered dz" in the loop log has been looked at on a replay.
     resume_loop_z_sigma_m: 0.0
 
-    # "Map so far" merge on pgo/map_cloud (rviz) and pgo/map_cloud_file (backend).
+    # ---- "Map so far" on pgo/map_cloud (rviz) and pgo/map_cloud_file (backend) ----
     map_cloud_resolution: 0.2   # voxel leaf (m) of the published merge
     map_cloud_pub_period: 3.0   # min seconds between publishes
-    # Base dir of the PCD hand-off to the backend (the launch appends /<robot_id>).
-    # Must be a tmpfs both containers share: the host's /dev/shm with `ipc: host`.
+    # Base dir of the PCD hand-off (the launch appends /<robot_id>). A tmpfs
+    # both containers share: the host's /dev/shm with `ipc: host`.
     map_cloud_dir: /dev/shm/syncai_pgo
     # true: map from launch without pgo/start_mapping (bag replays only).
     start_on_launch: false
 
-    # Post-save map cleaning: after save_maps with save_patches, a detached
-    # `clean_map <dir>` replaces map.pcd without dynamic voxels (people) and
-    # sparse ones (one-off returns). See README "Cleaning map.pcd".
+    # ---- Post-save cleaning (README, "Cleaning map.pcd") ----
     map_clean_enabled: true
-    map_clean_voxel_size: 0.1        # voxel edge, m
-    map_clean_max_range: 20.0        # judging range, not the lidar's; farther points are kept, m
-    # map_clean_min_range and map_clean_lidar_height: params/models/<robot_model>.yaml
-    map_clean_floor_band: 0.25       # +- m around the floor where neither rule applies
-    # Above this the dynamic rule applies inside the floor band too (feet), m.
-    map_clean_floor_band_dynamic: 0.1
+    map_clean_voxel_size: 0.1          # voxel edge, m
+    map_clean_max_range: 20.0          # judging range, not the lidar's, m
+    map_clean_floor_band: 0.25         # +- m around the floor exempt from the sparse rule
+    map_clean_floor_band_dynamic: 0.1  # m above the floor exempt from the dynamic rule
     map_clean_dynamic_max_height: 2.0  # people are looked for up to floor + this, m
-    map_clean_floor_radius: 10.0     # keyframes within this give a cell its floor, m
-    map_clean_sparse_min_hits: 2     # int; <= 1 turns the sparse rule off
-    map_clean_dynamic_miss_ratio: 2.0
-    map_clean_dynamic_min_miss: 3    # int; <= 0 turns the dynamic rule off
-    # The robot's own path: what stood within this of the level track, from the
-    # floor band up to map_clean_track_clear_height, and was seen through at
-    # least dynamic_min_miss times, is removed however often it was hit (a
-    # person who stood on the path after the robot passed, a door shut on
-    # another pass). Under the body's half-width. <= 0 = off. README, "Cleaning
-    # map.pcd".
+    map_clean_floor_radius: 10.0       # keyframes within this give a cell its floor, m
+    map_clean_sparse_min_hits: 2       # int; <= 1 turns the sparse rule off
+    map_clean_dynamic_miss_ratio: 2.0  # misses / hits from which a voxel is a person
+    map_clean_dynamic_min_miss: 3      # int; <= 0 turns the dynamic rule off
+    # The robot's own path: what stood within this of the level track is
+    # removed up to map_clean_track_clear_height (the model's file), m.
+    # <= 0 = off.
     map_clean_track_clear_radius: 0.2
-    # map_clean_track_clear_height: params/models/<robot_model>.yaml
-    # Cut rays below the floor so reflections off a glossy floor count no misses.
+    # Cut rays below the floor (reflections off a glossy floor).
     map_clean_clip_below_floor: true
-    # Also write octomap.bt for the 3D paths of syncai_global_planner's Octo3D.
-    # Most of the memory when on.
-    # Only the default: a save_maps call that sets octomap ON or OFF decides for itself.
+    # Also write octomap.bt for syncai_global_planner's Octo3D. Only the
+    # default: a save_maps call that sets octomap ON or OFF decides for itself.
     map_clean_octomap: false
     # Close enclosed floor gaps in octomap.bt (only) within this of the path, m.
     # <= 0 = off.
     map_clean_floor_fill_radius: 3.0
-    map_clean_nice: 10               # int
+    map_clean_nice: 10                 # int

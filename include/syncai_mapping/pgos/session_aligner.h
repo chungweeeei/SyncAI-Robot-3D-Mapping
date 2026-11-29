@@ -37,14 +37,12 @@ namespace syncai_mapping
  *
  * THE REGISTRATION'S ROLL / PITCH IS KEPT: the result is the whole map <- odom transform, not a
  * rotation about z. Both frames are gravity-aligned, but each by its own static IMU
- * initialisation, and those do not agree: on robot01 two runs begun 85 deg apart in heading
- * levelled themselves 0.76 deg apart (2026-11-20, record/resume_a + resume_b), where two begun
- * at one pose differed by 0.08 -- an error of about half a degree that turns with the sensor, an
- * accelerometer bias by its signature. Dropped, as this did at first, that tilt left the new run
- * leaning on the saved map: 1 cm a metre, 5.7 cm within 6 m of the start. The saved map is the
- * one that cannot move, so its up is the run's (PoseGraphOptimizer::loadPrior takes it from this
- * transform). The tilt is reported, and above max_tilt_deg the alignment fails: by then the
- * registration is more likely wrong than the levelling that far off.
+ * initialisation, and those agree only to a fraction of a degree; dropped, that tilt leaves the
+ * new run leaning on the saved map by about 1 cm a metre (README, "Resuming a saved map", has
+ * the measurement). The saved map is the one that cannot move, so its up is the run's
+ * (PoseGraphOptimizer::loadPrior takes it from this transform). The tilt is reported, and above
+ * max_tilt_deg the alignment fails: by then the registration is more likely wrong than the
+ * levelling that far off.
  *
  * ROS-free. Every threshold here is a first guess, to be calibrated on replays from the attempts
  * the result lists.

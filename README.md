@@ -194,8 +194,9 @@ many **passed through** it (M), and rewrites `map.pcd` without two classes of po
   the body. The radius stays under the body's half-width so that a wall stays with the passes
   ~0.1 m apart, and the band starts above the floor band so that a kerb stays. A resumed map's
   voxel that stands from a later run on is not cleared. What it cannot tell apart: something the
-  robot pushed aside or stepped over within the radius goes too. On dp_1125 it took the
-  operator and the door and a few single voxels, and no wall or tread.
+  robot pushed aside or stepped over within the radius goes too. On dp_1125 (2430 keyframes) the
+  level-stretch test left 524 segments out, and the rule took the operator and the door and a
+  few single voxels, and no wall or tread.
   `test/test_map_clean.cpp` holds a blocker that stood on the path after the robot passed.
 - **A resumed map is judged run by run where its runs disagree** (`sessions.json`). Counted over
   every keyframe alike, something that arrived between two runs has a person's signature: hit by
@@ -236,7 +237,8 @@ rewritten at most once a second: `fraction` is how much of the whole clean is do
 1 — `ok` says done), which is what the console's bar is drawn from; `stage` is `hits`, `misses`,
 `tree`, `map` or `write`, for a person reading the file. There is none before the clean has the
 host's lock, so a queued clean reads as `converting` with no progress. The stages' shares of the
-time are `overallFraction` in `recipe.cpp`, timed on one 3026-keyframe site (the `misses` pass is
+time are `overallFraction` in `recipe.cpp`, timed on one 3026-keyframe site with the tree (308 s
+on a dev machine: hits 3 s, misses 220 s, tree 11 s, map 74 s, write 1 s; the `misses` pass is
 about 70 % of it).
 
 Run by hand to re-clean any save with `patches/` + `poses.txt`; with `--octomap 1` this is also

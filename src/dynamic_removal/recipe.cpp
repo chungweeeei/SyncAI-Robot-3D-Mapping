@@ -60,9 +60,8 @@ std::string isoUtcNow()
 
 double overallFraction(const std::string & stage, size_t done, size_t total)
 {
-  // Each stage's share of the clean's time, in the order clean() runs them.
-  // Timed on one site (3026 keyframes, with the tree, 308 s on a dev
-  // machine: hits 3 s, misses 220 s, tree 11 s, map 74 s, write 1 s). The
+  // Each stage's share of the clean's time, in the order clean() runs them,
+  // as timed on one site with the tree (README, "Cleaning map.pcd"). The
   // misses pass ray-casts every scan and feeds the tree, which is why it is
   // most of it; without the tree it is a smaller share and the bar only
   // runs unevenly, never back.

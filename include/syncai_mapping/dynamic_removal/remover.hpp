@@ -118,10 +118,9 @@ struct Params
   // + track_clear_height (m), nothing stood for good. A voxel hit there that
   // at least dynamic_min_miss scans (and at least one) also saw through is
   // removed however often it was hit: someone who stood on the path after the
-  // robot had passed (the operator at a stair foot while the robot waited
-  // there: dp_1125, 2026-11-25, hit by ~20 scans and seen through by 10-30,
-  // under the ratio), a door shut on another pass. The dynamic rule cannot
-  // take those: they were seen standing about as often as seen through.
+  // robot had passed, a door shut on another pass. The dynamic rule cannot
+  // take those: they were seen standing about as often as seen through
+  // (README, "Cleaning map.pcd", has the case this was written for).
   //
   // The radius is under the body's half-width, so a wall beside the track
   // stays with the passes some 0.1 m apart; the band starts above the floor

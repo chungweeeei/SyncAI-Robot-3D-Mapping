@@ -398,10 +398,7 @@ constexpr double kLevelReach = 3.0;  // m
 // a walk; one on a stretch whose height varies by more than kTrackLevelTol
 // within kTrackLevelWindow keyframes either side is on stairs or a landing,
 // where the keyframe's floor (z - lidar_height) is not the tread under the
-// body, and a tread would fall inside the band. On dp_1125 (2430 keyframes)
-// the window left 524 segments out; inside, the band held the operator at a
-// stair foot and a door shut on another pass, and a few single voxels, and no
-// wall or tread.
+// body, and a tread would fall inside the band.
 constexpr double kTrackMaxSegment = 1.0;  // m; keyframes are ~0.5 m apart
 constexpr double kTrackLevelTol = 0.1;    // m
 constexpr size_t kTrackLevelWindow = 8;   // keyframes either side
