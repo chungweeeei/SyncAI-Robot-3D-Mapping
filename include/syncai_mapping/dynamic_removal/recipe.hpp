@@ -62,6 +62,16 @@ std::string failed(
 // std::runtime_error (path-free text).
 void writeAtomic(const std::filesystem::path & dir, const std::string & json);
 
+// The "params" of <dir>/map_clean.recipe.json laid over `params`: the values
+// the map was last cleaned with, the robot's body among them, which is what a
+// clean run by hand starts from (clean_map) and where apply_octomap_edits
+// takes its clearance. A key the document does not have leaves its field as
+// it was (an older save's sidecar has fewer), and so does every key when this
+// returns false: no sidecar, not JSON, no "params" object, or a value of the
+// wrong type (`why` says which, in path-free text). Whatever "status" the
+// document has: a failed clean's params are as good as a finished one's.
+bool readParams(const std::filesystem::path & dir, Params & params, std::string & why);
+
 }  // namespace syncai_mapping::dynamic_removal::recipe
 
 #endif  // SYNCAI_MAPPING__DYNAMIC_REMOVAL__RECIPE_HPP_

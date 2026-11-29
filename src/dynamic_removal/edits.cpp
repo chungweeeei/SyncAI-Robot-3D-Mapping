@@ -22,11 +22,6 @@ namespace
 // The key's range; a value outside it is not a key of any tree.
 constexpr int kKeyMax = 65535;
 
-fs::path tmpPath(const fs::path & dir, const char * name)
-{
-  return dir / (std::string(name) + ".tmp");
-}
-
 }  // namespace
 
 Edits read(const fs::path & dir, const std::string & file)
@@ -82,6 +77,10 @@ Edits read(const fs::path & dir, const std::string & file)
 
 void apply(const fs::path & dir, const Edits & edits, const Params & params, Measurements & out)
 {
+  // Also false for NaN, which is Params' "not set".
+  if (!(params.clearance >= 0.0)) {
+    throw std::invalid_argument("clearance is not set: it is the robot's body and has no default");
+  }
   const fs::path tree_path = dir / kOctomapFile;
   const fs::path raw_path = dir / kRawOctomapFile;
   std::error_code ec;

@@ -10,6 +10,9 @@
 #include <cstdio>
 #include <unordered_set>
 
+namespace syncai_mapping
+{
+
 namespace
 {
 // The coarse score: a scan point counts when it lands in an occupied cell of the saved map or in
@@ -25,13 +28,6 @@ constexpr double kDistinctYaw = 10.0 * M_PI / 180.0;
 // The coarse map is re-voxelised whenever this many points have been stacked, as the live merge
 // does, so it stays the size of the place.
 constexpr size_t kCoarseMapVoxelEvery = 2'000'000;
-
-double wrapAngle(double a)
-{
-  while (a > M_PI) a -= 2.0 * M_PI;
-  while (a < -M_PI) a += 2.0 * M_PI;
-  return a;
-}
 
 // 21 bits a coordinate: +-500 km at kScoreVoxel.
 uint64_t cellKey(int64_t x, int64_t y, int64_t z)
@@ -385,3 +381,5 @@ SessionAlignResult SessionAligner::align(
   result.tilt_residual_deg = best_attempt.tilt_residual_deg;
   return result;
 }
+
+}  // namespace syncai_mapping

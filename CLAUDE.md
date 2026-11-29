@@ -1,10 +1,8 @@
 # CLAUDE.md
 
-The ROS 2 package `syncai_mapping` (C++17, `rclcpp`), the SyncAI mapping back end, moved here from
-`~/Projects/SyncAI-Robot-Workspace-dynamic-removal/src/syncai_mapping` (branch
-`feat/mapping-dynamic-removal`, commit `21d338f`), where the offline `hba_node` is already gone:
-only the pose graph and its post-save map cleaning live here. C++ rather than rclrs because GTSAM
-and PCL are far more mature there. Three executables:
+The ROS 2 package `syncai_mapping` (C++17, `rclcpp`), the SyncAI mapping back end: the pose graph
+and its post-save map cleaning. C++ rather than rclrs because GTSAM and PCL are far more mature
+there. Three executables:
 
 - `pgo_node`: pose graph over `syncai_pointlio`'s odometry and dense body clouds. Keyframes, loop
   closure (small_gicp + `PlanarLoopFactor`), GTSAM iSAM2, the `map -> <robot_id>/pointlio_odom`
@@ -22,10 +20,18 @@ and PCL are far more mature there. Three executables:
   `map_clean_octomap` (default off) it also writes `octomap.bt` (free + occupied, built in the
   same misses pass; never-seen space is unknown, removed voxels are free only if a ray passed
   through them, hit floor-band voxels stay occupied against grazing rays, and enclosed gaps in the floor within
-  `map_clean_floor_fill_radius` of the path are closed) for `octomap_planner`'s 3D global paths. Its outputs
+  `map_clean_floor_fill_radius` of the path are closed) for the 3D global paths of `syncai_global_planner`'s `Octo3D`. Its outputs
   are `map.pcd`, `octomap.bt` and `map_clean.recipe.json`; the 2D map is made from `map.pcd`
   downstream, so the tree must never fail the clean (out of memory drops it, `map.pcd` still
   goes).
+  **A cleaning parameter is one field of `dynamic_removal::Params` and one row of `kParamFields`**
+  (`dynamic_removal/remover.hpp`): the ROS parameter `map_clean_<key>`, the `--<key>` option, the
+  command line `pgo_node` spawns the clean with and the sidecar's `params` all come from that
+  table (`param_text.hpp`, `recipe.cpp`). Add the row, then the value in
+  `params/mapping_params.yaml` and the README's table; `Measurements` has the same in
+  `kMeasurementFields`. The robot's body (`min_range`, `lidar_height`, `track_clear_height`) has
+  no default anywhere: a model's `params/models/<robot_model>.yaml` sets it, and a hand run
+  takes it from the map's own sidecar.
 - `apply_octomap_edits` (`dynamic_removal/edits.*`): run by hand after the console's ground
   editor saved `octomap_edits.json` (absolute OcTree keys of the voxels an operator marked as
   floor, one per column). Sets each occupied and the `body_clearance` above it observed-free,
@@ -35,7 +41,11 @@ and PCL are far more mature there. Three executables:
   patched map needs its session restarted.
 
 Each executable's `main` is a thin entry point in `src/apps/<executable>.cpp`; the logic lives in
-the libraries (`pgo_node_impl.cpp` + `pgos/`, `dynamic_removal/`), which the tests link.
+the libraries, which the tests link. `pgo_node` is `pgo_node_impl.cpp` (the ROS shell: parameters,
+intake, the run's state machine, the services) over three ROS-free parts: `pgos/` (the pose
+graph, in `namespace syncai_mapping`), `map_cloud_handoff.*` (the "map so far" files and their
+notice) and `map_clean_launcher.*` (the `clean_map` processes it spawns). `dynamic_removal/` is
+the cleaning itself; `remover.cpp`'s `Clean` runs it pass by pass.
 
 `README.md` is the authoritative behaviour reference (the run lifecycle, threading, loop
 verification, cleaning `map.pcd`, gotchas). Read the relevant section before changing behaviour.
@@ -83,7 +93,7 @@ docker exec syncai-robot-3d-mapping bash -lc 'cd /workspace && colcon test --pac
   `map_cloud_file` notice, `map_clean.recipe.json`, `sessions.json`) goes through
   `nlohmann::ordered_json`; do not hand-format JSON again.
 - `syncai_common` and `small_gicp` are colcon packages from `dependencies.repos`; keep those pins in
-  step with the Workspace's `interface.repos` / `third-party.repos`.
+  step with the Workspace's `dependencies.repos` / `third-party.repos`.
 
 ## Real-robot safety
 

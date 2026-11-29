@@ -10,6 +10,9 @@
 
 #include "syncai_mapping/pgos/sessions.h"
 
+namespace syncai_mapping
+{
+
 namespace fs = std::filesystem;
 
 SavedMap readSavedMap(const fs::path & dir)
@@ -67,3 +70,5 @@ SavedMap readSavedMap(const fs::path & dir)
   }
   return map;
 }
+
+}  // namespace syncai_mapping

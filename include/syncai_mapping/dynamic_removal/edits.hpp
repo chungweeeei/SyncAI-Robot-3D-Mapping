@@ -10,8 +10,9 @@
 // closes only enclosed gaps, so a floor no ray looked into stays unknown and
 // the planner refuses it. An operator who knows it is floor marks it; this
 // makes the mark the planner's: the voxel occupied and the body clearance
-// above it observed-free, which is what octomap_planner's surface rules need
-// (no_free_above / clearance_unknown otherwise).
+// above it observed-free, which is what the surface rules of
+// syncai_global_planner's Octo3D need (no_free_above / clearance_unknown
+// otherwise).
 //
 // The tree as the clean wrote it is kept as octomap.raw.bt the first time,
 // and every apply starts from it, so a patch erased in the console really
@@ -24,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -48,7 +50,13 @@ struct Params
   // planner's body_clearance, which it needs free to stand there. A voxel
   // already occupied in the band is left (a wall foot, a shelf), which the
   // planner then refuses on its own, rightly.
-  double clearance = 0.6;
+  //
+  // The robot's body, so no default (NaN = unset; apply() refuses it): 0.6 m
+  // is the G23's, and a patch cleared that high is still refused by the
+  // planner of an M20, which needs 0.8 m. apply_octomap_edits takes it from
+  // the map's own sidecar (the clean's track_clear_height, which each robot
+  // model's params file sets to that planner's body_clearance).
+  double clearance = std::numeric_limits<double>::quiet_NaN();
 };
 
 struct Edits
@@ -87,7 +95,9 @@ Edits read(const std::filesystem::path & dir, const std::string & file = kEditsF
 // Patch <dir>/octomap.bt from the record: start from octomap.raw.bt (copied
 // from octomap.bt if absent), set every key occupied and its clearance band
 // free, write octomap.bt.tmp and rename. Throws InputError or
-// std::runtime_error naming files relative to dir only.
+// std::runtime_error naming files relative to dir only, and
+// std::invalid_argument, before anything is touched, for a clearance that is
+// unset or negative.
 void apply(
   const std::filesystem::path & dir, const Edits & edits, const Params & params,
   Measurements & out);

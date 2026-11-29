@@ -3,6 +3,9 @@
 
 #include "syncai_mapping/pgos/commons.h"
 
+namespace syncai_mapping
+{
+
 /**
  * Scan Context (Kim & Kim, IROS 2018): a pose-independent place descriptor, the global source of
  * loop candidates. Unlike the radius search it does not trust the current estimate, so it still
@@ -39,3 +42,5 @@ public:
   // psi in (-pi, pi] for a shift returned by distance().
   static double yawOfShift(int shift);
 };
+
+}  // namespace syncai_mapping

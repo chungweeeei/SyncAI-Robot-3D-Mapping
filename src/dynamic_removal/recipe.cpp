@@ -8,6 +8,8 @@
 #include <fstream>
 #include <stdexcept>
 #include <system_error>
+#include <type_traits>
+#include <variant>
 
 #include "nlohmann/json.hpp"
 
@@ -31,20 +33,9 @@ Json head(const char * status, const std::string & started_at)
 Json paramsJson(const Params & p)
 {
   Json j;
-  j["voxel_size"] = p.voxel_size;
-  j["max_range"] = p.max_range;
-  j["min_range"] = p.min_range;
-  j["lidar_height"] = p.lidar_height;
-  j["floor_band"] = p.floor_band;
-  j["floor_band_dynamic"] = p.floor_band_dynamic;
-  j["dynamic_max_height"] = p.dynamic_max_height;
-  j["floor_radius"] = p.floor_radius;
-  j["sparse_min_hits"] = p.sparse_min_hits;
-  j["dynamic_miss_ratio"] = p.dynamic_miss_ratio;
-  j["dynamic_min_miss"] = p.dynamic_min_miss;
-  j["clip_below_floor"] = p.clip_below_floor;
-  j["octomap"] = p.octomap;
-  j["floor_fill_radius"] = p.floor_fill_radius;
+  for (const ParamField & f : kParamFields) {
+    std::visit([&](auto member) { j[f.key] = p.*member; }, f.member);
+  }
   return j;
 }
 
@@ -69,9 +60,8 @@ std::string isoUtcNow()
 
 double overallFraction(const std::string & stage, size_t done, size_t total)
 {
-  // Each stage's share of the clean's time, in the order clean() runs them.
-  // Timed on one site (3026 keyframes, with the tree, 308 s on a dev
-  // machine: hits 3 s, misses 220 s, tree 11 s, map 74 s, write 1 s). The
+  // Each stage's share of the clean's time, in the order clean() runs them,
+  // as timed on one site with the tree (README, "Cleaning map.pcd"). The
   // misses pass ray-casts every scan and feeds the tree, which is why it is
   // most of it; without the tree it is a smaller share and the bar only
   // runs unevenly, never back.
@@ -122,26 +112,18 @@ std::string ok(
   j["finished_at"] = finished_at;
   j["params"] = paramsJson(params);
   Json & mj = j["measurements"];
-  mj["keyframes"] = m.keyframes;
-  mj["skipped_patches"] = m.skipped_patches;
-  mj["points"] = m.points;
-  mj["clipped_rays"] = m.clipped_rays;
-  mj["sessions"] = m.sessions;
-  if (!m.sessions_warning.empty()) mj["sessions_warning"] = m.sessions_warning;
-  mj["dynamic_voxels"] = m.dynamic_voxels;
-  mj["session_kept_voxels"] = m.session_kept_voxels;
-  mj["sparse_voxels"] = m.sparse_voxels;
-  mj["map_points_removed"] = m.map_points_removed;
-  mj["map_points_kept"] = m.map_points_kept;
-  mj["octomap_written"] = m.octomap_written;
-  mj["octomap_leaves"] = m.octomap_leaves;
-  mj["octomap_occupied_leaves"] = m.octomap_occupied_leaves;
-  mj["octomap_free_leaves"] = m.octomap_free_leaves;
-  mj["octomap_unknown_voxels"] = m.octomap_unknown_voxels;
-  mj["octomap_floor_restored"] = m.octomap_floor_restored;
-  mj["octomap_floor_filled"] = m.octomap_floor_filled;
-  if (!m.octomap_error.empty()) mj["octomap_error"] = m.octomap_error;
-  mj["elapsed_s"] = m.elapsed_s;
+  for (const MeasurementField & f : kMeasurementFields) {
+    std::visit(
+      [&](auto member) {
+        using T = std::decay_t<decltype(m.*member)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+          if (!(m.*member).empty()) mj[f.key] = m.*member;
+        } else {
+          mj[f.key] = m.*member;
+        }
+      },
+      f.member);
+  }
   return dump(j);
 }
 
@@ -158,6 +140,53 @@ std::string failed(
   j["params"] = paramsJson(params);
   j["error"] = line;
   return dump(j);
+}
+
+bool readParams(const std::filesystem::path & dir, Params & params, std::string & why)
+{
+  std::ifstream in(dir / kSidecarFile);
+  if (!in) {
+    why = std::string("no ") + kSidecarFile;
+    return false;
+  }
+  const nlohmann::json doc = nlohmann::json::parse(in, nullptr, false);
+  if (doc.is_discarded() || !doc.is_object()) {
+    why = std::string(kSidecarFile) + " is not a JSON object";
+    return false;
+  }
+  const auto it = doc.find("params");
+  if (it == doc.end() || !it->is_object()) {
+    why = std::string(kSidecarFile) + " has no params";
+    return false;
+  }
+  // Into a copy, so a document that turns out wrong half way changes nothing.
+  Params read = params;
+  for (const ParamField & f : kParamFields) {
+    const auto v = it->find(f.key);
+    if (v == it->end()) continue;
+    const bool ok = std::visit(
+      [&](auto member) {
+        using T = std::decay_t<decltype(read.*member)>;
+        if constexpr (std::is_same_v<T, bool>) {
+          if (!v->is_boolean()) return false;
+        } else if constexpr (std::is_same_v<T, int>) {
+          if (!v->is_number_integer()) return false;
+        } else {
+          // null is how a NaN was written: a field unset when the document was.
+          if (v->is_null()) return true;
+          if (!v->is_number()) return false;
+        }
+        read.*member = v->template get<T>();
+        return true;
+      },
+      f.member);
+    if (!ok) {
+      why = std::string(kSidecarFile) + ": params." + f.key + " has the wrong type";
+      return false;
+    }
+  }
+  params = read;
+  return true;
 }
 
 void writeAtomic(const std::filesystem::path & dir, const std::string & json)

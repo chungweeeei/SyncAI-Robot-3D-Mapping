@@ -2,6 +2,9 @@
 
 #include <cmath>
 
+namespace syncai_mapping
+{
+
 ScanContext::Descriptor ScanContext::make(const CloudType & level_cloud, double max_range)
 {
   Descriptor desc = Descriptor::Zero(kNumRings, kNumSectors);
@@ -61,3 +64,5 @@ double ScanContext::yawOfShift(int shift)
   if (yaw > M_PI) yaw -= 2.0 * M_PI;
   return yaw;
 }
+
+}  // namespace syncai_mapping

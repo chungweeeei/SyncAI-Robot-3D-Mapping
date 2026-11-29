@@ -43,6 +43,8 @@
 #include "syncai_common/srv/save_maps.hpp"
 #include "syncai_common/srv/start_mapping.hpp"
 #include "syncai_mapping/dynamic_removal/remover.hpp"
+#include "syncai_mapping/map_clean_launcher.hpp"
+#include "syncai_mapping/map_cloud_handoff.hpp"
 #include "syncai_mapping/pgos/commons.h"
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/session_aligner.h"
@@ -151,14 +153,10 @@ public:
   PGONode();
   ~PGONode();
 
-  // ---- The file hand-off (see the map_cloud_file publisher) ----------------
+private:
+  // ---- The file hand-off: MapCloudHandoff has the files, the publishers are here ----
   void setupMapCloudDir();
-  static bool isMapCloudFile(const std::filesystem::directory_entry & entry);
   void clearMapCloudDir();
-  void pruneMapCloudFiles();
-  std::string mapCloudNoticeJson(
-    uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
-    size_t prior_points, const builtin_interfaces::msg::Time & time) const;
   void publishMapCloudNotice(
     uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
     size_t prior_points, const builtin_interfaces::msg::Time & time);
@@ -199,9 +197,6 @@ public:
   // SIGTERM any clean still running on map_dir before a new save replaces its input. Not waited
   // for; clean_map's poses.txt fingerprint keeps it from renaming over the new save.
   void stopMapCleanFor(const std::filesystem::path & map_dir);
-  // Remove an earlier save's sidecar, octomap.bt and the clean's .tmp files: their input
-  // (patches/, poses.txt) is about to be replaced.
-  static void removeMapCleanOutputs(const std::filesystem::path & map_dir);
 
   // 50 ms timer: keyframe selection, loop search, smoothing, TF, outputs.
   void timerCB();
@@ -231,16 +226,37 @@ public:
     const std::shared_ptr<syncai_common::srv::SaveMaps::Request> request,
     std::shared_ptr<syncai_common::srv::SaveMaps::Response> response);
 
-private:
-  // Cleans spawned and not yet reaped. Touched only by saveMapsCB and statusTimerCB (same default
-  // MutuallyExclusive group, so no lock) and the destructor, which only logs them.
-  struct MapCleanChild
+  // The cleans spawned and not yet reaped. Touched only by saveMapsCB and statusTimerCB (same
+  // default MutuallyExclusive group, so no lock) and the destructor, which only logs them.
+  MapCleanLauncher m_clean_launcher;
+  // One start / resume / reset in flight, from its first check to its return. It claims
+  // m_transitioning (a second one is refused, not queued), pauses the run, and on the way out,
+  // whichever way that is, an early return or an exception, undoes what was not committed: the
+  // phase goes back to what it was, a scan collection is stopped and the claim is released.
+  class RunTransition
   {
-    pid_t pid;
-    std::filesystem::path dir;
-    std::chrono::steady_clock::time_point started;
+  public:
+    explicit RunTransition(PGONode & node);
+    ~RunTransition();
+    RunTransition(const RunTransition &) = delete;
+    RunTransition & operator=(const RunTransition &) = delete;
+    // False: another start / resume / reset is running, and this one must change nothing.
+    bool claimed() const { return m_claimed; }
+    // The pause: RESETTING, stored under m_pgo_mutex, when the phase is `required`; then the
+    // status is published. False, with nothing changed, when it is not. saveMapsCB stores IDLE
+    // under the same mutex, so a racing reset either waits behind the save or finds IDLE and is
+    // refused -- it never pauses the run the save just ended.
+    bool pause(uint8_t required);
+    // The new run is in place: called with m_pgo_mutex held, beside the store of its phase.
+    void commit() { m_committed = true; }
+
+  private:
+    PGONode & m_node;
+    bool m_claimed;
+    bool m_paused = false;
+    bool m_committed = false;
+    uint8_t m_previous = syncai_common::msg::MappingStatus::IDLE;
   };
-  std::vector<MapCleanChild> m_map_clean_children;
   // The sequence start_mapping (required_phase IDLE) and reset_mapping (MAPPING) share: pause,
   // reset the LIO, rebuild the graph, resume. On false, `message` says why and the state is
   // unchanged; on true the node is MAPPING. `dropped` counts the run's own keyframes, `unloaded`
@@ -277,11 +293,11 @@ private:
   double m_last_map_cloud_time = 0.0;
   std::thread m_map_cloud_thread;
   // The file hand-off. m_map_cloud_seq is touched only under m_pgo_mutex; the worker gets a copy.
-  // dir_ok false: the directory could not be created, file output is off (PointCloud2 unaffected).
+  // m_handoff.ok() false: the directory could not be created, file output is off (PointCloud2
+  // unaffected).
   rclcpp::Publisher<std_msgs::msg::String>::SharedPtr m_map_cloud_file_pub;
   uint64_t m_map_cloud_seq = 0;
-  std::string m_map_cloud_dir;
-  bool m_map_cloud_dir_ok = false;
+  MapCloudHandoff m_handoff;
   // A resumed run's saved map, merged once and handed off as its own file (prior_path in the
   // notice): its keyframes are frozen, so the merge cannot change during the run. Touched only by
   // the merge worker, and by stopRunLocked after it has joined the worker.
@@ -295,15 +311,15 @@ private:
   rclcpp::TimerBase::SharedPtr m_status_timer;
   std::atomic<uint32_t> m_key_pose_count{0};
   std::atomic<uint32_t> m_loop_count{0};
-  // m_transitioning rejects a concurrent start/reset rather than queueing it, which would read a
-  // boundary the first had invalidated. Belt and braces: the handlers already share a
-  // MutuallyExclusive group.
   rclcpp::CallbackGroup::SharedPtr m_srv_cb_group;
   rclcpp::CallbackGroup::SharedPtr m_cli_cb_group;
   rclcpp::Service<syncai_common::srv::StartMapping>::SharedPtr m_start_srv;
   rclcpp::Service<syncai_common::srv::ResumeMapping>::SharedPtr m_resume_srv;
   rclcpp::Service<syncai_common::srv::ResetMapping>::SharedPtr m_reset_srv;
   rclcpp::Client<syncai_common::srv::ResetLIO>::SharedPtr m_lio_reset_cli;
+  // Rejects a concurrent start / resume / reset rather than queueing it, which would read a
+  // boundary the first had invalidated. Belt and braces: the handlers already share a
+  // MutuallyExclusive group.
   std::atomic<bool> m_transitioning{false};
   // The directory a resumed run's saved map was read from, empty for a run begun empty. A save
   // into it is refused: save_maps empties patches/ before it writes, and those patches are the

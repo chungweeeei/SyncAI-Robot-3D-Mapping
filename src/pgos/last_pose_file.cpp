@@ -5,6 +5,9 @@
 
 #include "nlohmann/json.hpp"
 
+namespace syncai_mapping
+{
+
 std::optional<LastPoseFile> readLastPoseFile(const std::filesystem::path & path, std::string & why)
 {
   std::ifstream in(path);
@@ -38,3 +41,5 @@ std::optional<LastPoseFile> readLastPoseFile(const std::filesystem::path & path,
     pose.saved_at = doc["saved_at"].get<std::string>();
   return pose;
 }
+
+}  // namespace syncai_mapping

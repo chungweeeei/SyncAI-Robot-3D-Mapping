@@ -19,7 +19,11 @@
 #include "syncai_mapping/pgos/gravity_prior_factor.h"
 #include "syncai_mapping/pgos/planar_anchor_factor.h"
 #include "syncai_mapping/pgos/planar_loop_factor.h"
+#include "syncai_mapping/pgos/registration.h"
 #include "syncai_mapping/pgos/scan_context.h"
+
+namespace syncai_mapping
+{
 
 // A keyframe of the run, or one loaded from a saved map (PoseGraphOptimizer::loadPrior). A loaded
 // one has only its global pose and its clouds: the LIO pose, stamp and path length were never
@@ -46,16 +50,13 @@ struct LoopPair
 {
   size_t source_id;
   size_t target_id;
-  M3D r_offset;
-  V3D t_offset;
   double score;
-  // World-frame correction behind r_offset / t_offset (the GICP result, projected to x / y / yaw
-  // with loop_planar_correction): moves the source keyframe onto the target submap. Kept for
-  // pgo_node's log (notably its z).
+  // World-frame correction (the GICP result, projected to x / y / yaw): moves the source keyframe
+  // onto the target submap. Kept for pgo_node's log.
   M3D gicp_r;
   V3D gicp_t;
   // (dx, dy, dyaw) of the corrected source relative to the target, world frame: the
-  // PlanarLoopFactor measurement. r_offset / t_offset feed the 6-DOF BetweenFactor instead.
+  // PlanarLoopFactor measurement.
   V3D planar_meas;
   // How far the registration moved the source keyframe in world z, before the planar projection
   // dropped it. Only logged within a run. Against a keyframe of a resumed map it is the height
@@ -79,22 +80,19 @@ struct PoseGraphOptimizerConfig
   double loop_gicp_max_corr_dist = 1.0;
   int loop_gicp_num_threads = 4;
   int loop_gicp_num_neighbors = 20;
-  // Constrain only world x / y / yaw (PlanarLoopFactor) instead of a 6-DOF BetweenFactor; the
-  // registration is projected onto x / y / yaw about world z first. Point-LIO's world frame is
-  // gravity-aligned, so a loop has nothing to add on z / roll / pitch, while a 6-DOF edge with a
-  // slightly wrong tilt bends the chain into a double floor (and a body-frame edge leaks x into z
-  // through the 15 deg lidar pitch). Off = the fork's 6-DOF behaviour.
-  bool loop_planar_correction = true;
-  // Only with loop_planar_correction = false: BetweenFactor variance on roll / pitch / z
-  // (rad^2 / m^2); x / y / yaw keep the fork's "variance = registration fitness".
-  double loop_noise_var_roll_pitch_z = 1e-2;
-  // Only with loop_planar_correction = true: yaw sigma (deg). The fork's "variance = fitness"
-  // read as rad^2 is a ~20 deg sigma, which the odometry chain (~1 deg accumulated) outvotes, so
-  // loops never corrected yaw. <= 0 = variance = fitness.
+  // A loop constrains world x / y / yaw only (PlanarLoopFactor); the registration is projected
+  // onto x / y / yaw about world z first. Point-LIO's world frame is gravity-aligned, so a loop
+  // has nothing to add on z / roll / pitch, while a 6-DOF edge with a slightly wrong tilt bends
+  // the chain into a double floor (and a body-frame edge leaks x into z through the 15 deg lidar
+  // pitch). There is no 6-DOF loop edge here for that reason.
+  //
+  // Yaw sigma (deg). "Variance = registration fitness" read as rad^2 is a ~20 deg sigma, which
+  // the odometry chain (~1 deg accumulated) outvotes, so loops never corrected yaw.
+  // <= 0 = variance = fitness.
   double loop_noise_yaw_sigma_deg = 1.5;
-  // Only with loop_planar_correction = true: x / y sigma (m). "Variance = fitness" is a
-  // 0.25-0.39 m sigma at typical corridor fitness, which a few hundred odometry edges outvote,
-  // leaving loops half-closed. <= 0 = variance = fitness.
+  // x / y sigma (m). "Variance = fitness" is a 0.25-0.39 m sigma at typical corridor fitness,
+  // which a few hundred odometry edges outvote, leaving loops half-closed.
+  // <= 0 = variance = fitness.
   double loop_noise_xy_sigma_m = 0.05;
   // Per-keyframe tilt anchor (GravityPriorFactor) sigma (deg), holding roll / pitch to the LIO.
   // Needed once loops correct yaw with real weight, or yaw is partly realised as pitch and the
@@ -147,6 +145,22 @@ struct PoseGraphOptimizerConfig
   bool loop_sc_enabled = false;
   double loop_sc_max_range = 20.0;  // m, descriptor radius
   double loop_sc_dist_tresh = 0.2;  // cosine distance, lower = stricter
+
+  // The loop_* values a registration is judged by, as registration.h takes them: what
+  // verifyCandidate uses, and what the session alignment starts from (it registers with the
+  // loops' settings and sets its own, stricter, min_inlier_ratio).
+  RegistrationGates loopGates() const
+  {
+    RegistrationGates gates;
+    gates.resolution = loop_submap_resolution;
+    gates.max_corr_dist = loop_gicp_max_corr_dist;
+    gates.inlier_dist = loop_inlier_dist;
+    gates.min_overlap_ratio = loop_min_overlap_ratio;
+    gates.min_inlier_ratio = loop_min_inlier_ratio;
+    gates.score_tresh = loop_score_tresh;
+    gates.min_xy_info_ratio = loop_min_xy_info_ratio;
+    return gates;
+  }
 
   // ---- A resumed run (loadPrior) only ----
   //
@@ -242,8 +256,15 @@ public:
   const std::vector<LoopCandidateReport> & lastCandidates() const { return m_last_candidates; }
   // Extra iSAM2 update() steps the last smoothAndUpdate() took to settle a loop (0 without one).
   int lastLoopIterations() const { return m_last_loop_iterations; }
-  std::vector<std::pair<size_t, size_t>> & historyPairs() { return m_history_pairs; }
-  std::vector<KeyPoseWithCloud> & keyPoses() { return m_key_poses; }
+  // Read-only: a keyframe's pose is this class's to write, and a loaded one's is nobody's.
+  const std::vector<std::pair<size_t, size_t>> & historyPairs() const { return m_history_pairs; }
+  const std::vector<KeyPoseWithCloud> & keyPoses() const { return m_key_poses; }
+  // The one thing a caller adds to a keyframe after addKeyPose(): the newest one's preview
+  // cloud (KeyPoseWithCloud::preview_cloud), which is pgo_node's, at its own resolution.
+  void setNewestPreview(const CloudType::Ptr & preview)
+  {
+    m_key_poses.back().preview_cloud = preview;
+  }
 
   M3D offsetR() { return m_r_offset; }
   V3D offsetT() { return m_t_offset; }
@@ -303,3 +324,5 @@ private:
   std::vector<LoopCandidateReport> m_last_candidates;
   int m_last_loop_iterations = 0;
 };
+
+}  // namespace syncai_mapping

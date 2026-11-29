@@ -19,7 +19,9 @@ namespace ed = syncai_mapping::dynamic_removal::edits;
 using syncai_mapping::dynamic_removal::kOctomapFile;
 
 constexpr double kRes = 0.1;
-// ceil(0.6 / 0.1): the default clearance band in cells.
+// The clearance every test applies unless it sets its own (edits::Params has no default: it is
+// the robot's body), and that band in cells, ceil(0.6 / 0.1).
+const ed::Params kParams{0.6};
 constexpr int kClearanceCells = 6;
 
 // A fresh map directory per test, removed afterwards.
@@ -172,7 +174,7 @@ TEST_F(OctomapEditsTest, ReadRejectsMalformedKeys)
 TEST_F(OctomapEditsTest, ApplyNeedsATree)
 {
   ed::Measurements m;
-  EXPECT_THROW(ed::apply(dir_, ed::Edits{kRes, {}}, ed::Params{}, m), ed::InputError);
+  EXPECT_THROW(ed::apply(dir_, ed::Edits{kRes, {}}, kParams, m), ed::InputError);
   EXPECT_FALSE(fs::exists(dir_ / ed::kRawOctomapFile));
 }
 
@@ -181,7 +183,7 @@ TEST_F(OctomapEditsTest, ApplyRejectsAnotherResolution)
   writeTree();
   const std::string before = readBytes(kOctomapFile);
   ed::Measurements m;
-  EXPECT_THROW(ed::apply(dir_, ed::Edits{0.05, {}}, ed::Params{}, m), ed::InputError);
+  EXPECT_THROW(ed::apply(dir_, ed::Edits{0.05, {}}, kParams, m), ed::InputError);
   EXPECT_EQ(readBytes(kOctomapFile), before);
 }
 
@@ -195,7 +197,7 @@ TEST_F(OctomapEditsTest, ApplyMakesFloorWithFreeSpaceAbove)
      {free_[0], free_[1], free_[2]},
      {unknown_[0], unknown_[1], unknown_[2]}}};
   ed::Measurements m;
-  ed::apply(dir_, edits, ed::Params{}, m);
+  ed::apply(dir_, edits, kParams, m);
 
   EXPECT_EQ(m.patches, 3u);
   EXPECT_EQ(m.floor_was_occupied, 1u);
@@ -233,7 +235,7 @@ TEST_F(OctomapEditsTest, ApplyLeavesOccupiedVoxelsInTheBand)
     ASSERT_TRUE(tree.writeBinary((dir_ / kOctomapFile).string()));
   }
   ed::Measurements m;
-  ed::apply(dir_, ed::Edits{kRes, {{unknown_[0], unknown_[1], unknown_[2]}}}, ed::Params{}, m);
+  ed::apply(dir_, ed::Edits{kRes, {{unknown_[0], unknown_[1], unknown_[2]}}}, kParams, m);
 
   EXPECT_EQ(m.clearance_kept_occupied, 1u);
   EXPECT_EQ(m.clearance_already_free, 1u);
@@ -262,10 +264,10 @@ TEST_F(OctomapEditsTest, ApplyIsIdempotent)
   writeTree();
   const ed::Edits edits{kRes, {{unknown_[0], unknown_[1], unknown_[2]}}};
   ed::Measurements first, second;
-  ed::apply(dir_, edits, ed::Params{}, first);
+  ed::apply(dir_, edits, kParams, first);
   const std::string once = readBytes(kOctomapFile);
   const std::string raw = readBytes(ed::kRawOctomapFile);
-  ed::apply(dir_, edits, ed::Params{}, second);
+  ed::apply(dir_, edits, kParams, second);
 
   // The second run starts from the raw copy again, so it sees the same tree.
   EXPECT_FALSE(second.raw_kept);
@@ -279,11 +281,11 @@ TEST_F(OctomapEditsTest, ApplyDropsAnErasedPatch)
 {
   writeTree();
   ed::Measurements m;
-  ed::apply(dir_, ed::Edits{kRes, {{unknown_[0], unknown_[1], unknown_[2]}}}, ed::Params{}, m);
+  ed::apply(dir_, ed::Edits{kRes, {{unknown_[0], unknown_[1], unknown_[2]}}}, kParams, m);
   ASSERT_EQ(stateAt(readTree(), unknown_), State::kOccupied);
 
   // The operator erased it in the console: the record is empty now.
-  ed::apply(dir_, ed::Edits{kRes, {}}, ed::Params{}, m);
+  ed::apply(dir_, ed::Edits{kRes, {}}, kParams, m);
   const octomap::OcTree tree = readTree();
   EXPECT_EQ(stateAt(tree, unknown_), State::kUnknown);
   EXPECT_EQ(stateAt(tree, above(unknown_, 1)), State::kUnknown);
@@ -298,7 +300,7 @@ TEST_F(OctomapEditsTest, ApplyStartsFromTheRawCopy)
   fs::copy_file(dir_ / kOctomapFile, dir_ / ed::kRawOctomapFile);
   writeFile(kOctomapFile, "a previous apply's output");
   ed::Measurements m;
-  ed::apply(dir_, ed::Edits{kRes, {}}, ed::Params{}, m);
+  ed::apply(dir_, ed::Edits{kRes, {}}, kParams, m);
 
   EXPECT_FALSE(m.raw_kept);
   EXPECT_EQ(readBytes(kOctomapFile), readBytes(ed::kRawOctomapFile));

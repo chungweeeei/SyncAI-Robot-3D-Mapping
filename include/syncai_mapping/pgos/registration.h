@@ -1,7 +1,11 @@
 #pragma once
 #include <small_gicp/pcl/pcl_registration.hpp>
 
+#include "syncai_mapping/pgos/angles.h"
 #include "syncai_mapping/pgos/commons.h"
+
+namespace syncai_mapping
+{
 
 // Registering one cloud onto another and judging the result: the part of loop verification that
 // does not know what a keyframe is. PoseGraphOptimizer::verifyCandidate wraps it with the graph's
@@ -15,7 +19,6 @@ using GicpRegistration = small_gicp::RegistrationPCL<PointType, PointType>;
 inline constexpr double kCoarseFactor = 3.0;
 
 M3D yawRotation(double yaw);
-double yawOf(const M3D & r);
 M4D toMatrix(const M3D & r, const V3D & t);
 CloudType::Ptr voxelized(const CloudType::Ptr & cloud, double resolution);
 
@@ -74,3 +77,5 @@ bool registerAndScore(
   GicpRegistration & fine, GicpRegistration & coarse, const CloudType::Ptr & source,
   const CloudType::Ptr & target, bool coarse_first, const RegistrationGates & gates,
   RegistrationReport & report, M4D & transform);
+
+}  // namespace syncai_mapping

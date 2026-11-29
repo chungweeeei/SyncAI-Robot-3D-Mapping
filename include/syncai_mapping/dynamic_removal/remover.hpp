@@ -11,9 +11,9 @@
 // revisited wall is offset and would be deleted). Both exist only after the
 // save.
 //
-// With Params::octomap it also writes octomap.bt for octomap_planner; the
-// misses pass already ray-casts every scan, so the tree costs memory, not a
-// second ray-cast.
+// With Params::octomap it also writes octomap.bt for syncai_global_planner's
+// Octo3D; the misses pass already ray-casts every scan, so the tree costs
+// memory, not a second ray-cast.
 //
 // A resumed map (sessions.json beside poses.txt, more than one mapping run)
 // is judged run by run where the runs disagree: see dynamic_miss_ratio.
@@ -21,11 +21,15 @@
 // No OctoMap or PCL header here: pgo_node includes this for Params and the
 // file names and links neither library.
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <variant>
 
 namespace syncai_mapping::dynamic_removal
 {
@@ -39,8 +43,20 @@ inline constexpr const char * kMapFile = "map.pcd";
 // else unknown.
 inline constexpr const char * kOctomapFile = "octomap.bt";
 
+// <dir>/<name>.tmp: what a file here is written as before it is renamed over
+// <name>, and what a new save removes of a clean it stopped.
+inline std::filesystem::path tmpPath(const std::filesystem::path & dir, const char * name)
+{
+  return dir / (std::string(name) + ".tmp");
+}
+
 // One field per CLI flag, per pgo_node ROS parameter (map_clean_<name>) and
-// per key of the sidecar's "params". Defaults are mapping_params.yaml's.
+// per key of the sidecar's "params" (kParamFields below). Defaults are
+// mapping_params.yaml's, except the three that are the robot's body
+// (min_range, lidar_height, track_clear_height): those have none. They differ
+// per robot model (params/models/<robot_model>.yaml), and a default here was
+// the G23's, which a clean of another robot's map ran on without a word: its
+// floor 12 cm off on an M20. Unset is NaN; see missingBodyParam().
 struct Params
 {
   // Voxel edge (m): the unit a point is judged in.
@@ -52,9 +68,11 @@ struct Params
   // misses through real structure.
   double max_range = 20.0;
   // Returns closer than this (m) are the robot's body: ignored, and kept.
-  double min_range = 0.5;
+  // The robot's body: no default.
+  double min_range = std::numeric_limits<double>::quiet_NaN();
   // Lidar origin above the floor (m); a keyframe's z minus this is its floor.
-  double lidar_height = 0.481;
+  // The robot's body: no default.
+  double lidar_height = std::numeric_limits<double>::quiet_NaN();
   // +- m around the local floor where the sparse rule does not apply: the
   // floor is sampled thinly, so a single hit is the norm there, and grazing
   // rays carve real floor voxels "free".
@@ -95,6 +113,28 @@ struct Params
   // (no sessions.json) is judged exactly as before.
   double dynamic_miss_ratio = 2.0;
   int dynamic_min_miss = 3;
+  // The mapping robot's own path. Where the robot walked, its body was: within
+  // track_clear_radius (m) of the track, between floor + floor_band and floor
+  // + track_clear_height (m), nothing stood for good. A voxel hit there that
+  // at least dynamic_min_miss scans (and at least one) also saw through is
+  // removed however often it was hit: someone who stood on the path after the
+  // robot had passed, a door shut on another pass. The dynamic rule cannot
+  // take those: they were seen standing about as often as seen through
+  // (README, "Cleaning map.pcd", has the case this was written for).
+  //
+  // The radius is under the body's half-width, so a wall beside the track
+  // stays with the passes some 0.1 m apart; the band starts above the floor
+  // band, so a kerb or a tread the track's height wobbles over stays; and
+  // only level stretches of track count (within 0.1 m over 8 keyframes either
+  // side), so stairs and their landings, where a keyframe's floor is not the
+  // floor under it, are left to the other rules. track_clear_height is the
+  // planner's body_clearance: what the robot passed under is cleared up to
+  // there, since the robot did pass. A resumed map's voxel that stands from a
+  // later run on (see above) is not cleared: a run's path says nothing about
+  // what arrived after it. track_clear_radius <= 0 turns this off.
+  double track_clear_radius = 0.2;
+  // The robot's body: no default.
+  double track_clear_height = std::numeric_limits<double>::quiet_NaN();
   // Rays that would pass more than (floor_band - voxel_size) below their own
   // keyframe's floor stop there, and their returns count as "clipped" rather
   // than hits: specular reflections off a glossy floor, whose rays would
@@ -115,6 +155,48 @@ struct Params
   double floor_fill_radius = 3.0;
 };
 
+// Every field of Params by its key, in the order the sidecar's "params" lists
+// them. The one list of them: the sidecar's writer and reader, clean_map's
+// options (--<key>, dashes for underscores), pgo_node's ROS parameters
+// (map_clean_<key>) and the command line it spawns clean_map with all go
+// through it (recipe.cpp, param_text.hpp), so a field added to Params and
+// here is in every one of them.
+struct ParamField
+{
+  const char * key;
+  std::variant<double Params::*, int Params::*, bool Params::*> member;
+};
+inline const std::array<ParamField, 16> kParamFields = {{
+  {"voxel_size", &Params::voxel_size},
+  {"max_range", &Params::max_range},
+  {"min_range", &Params::min_range},
+  {"lidar_height", &Params::lidar_height},
+  {"floor_band", &Params::floor_band},
+  {"floor_band_dynamic", &Params::floor_band_dynamic},
+  {"dynamic_max_height", &Params::dynamic_max_height},
+  {"floor_radius", &Params::floor_radius},
+  {"sparse_min_hits", &Params::sparse_min_hits},
+  {"dynamic_miss_ratio", &Params::dynamic_miss_ratio},
+  {"dynamic_min_miss", &Params::dynamic_min_miss},
+  {"track_clear_radius", &Params::track_clear_radius},
+  {"track_clear_height", &Params::track_clear_height},
+  {"clip_below_floor", &Params::clip_below_floor},
+  {"octomap", &Params::octomap},
+  {"floor_fill_radius", &Params::floor_fill_radius},
+}};
+
+// The first of the robot's body parameters that is still unset, by its key
+// ("min_range", "lidar_height", "track_clear_height"); nullptr when all three
+// are set. Whoever fills a Params asks before using it, and clean() refuses
+// one that fails this.
+inline const char * missingBodyParam(const Params & p)
+{
+  if (std::isnan(p.min_range)) return "min_range";
+  if (std::isnan(p.lidar_height)) return "lidar_height";
+  if (std::isnan(p.track_clear_height)) return "track_clear_height";
+  return nullptr;
+}
+
 struct Measurements
 {
   size_t keyframes = 0;        // patches read
@@ -129,6 +211,9 @@ struct Measurements
   // Voxels dynamic over all runs and kept because they stand from a later
   // run on (not counted in dynamic_voxels). 0 for one run.
   size_t session_kept_voxels = 0;
+  // Voxels removed for standing on the robot's own path (track_clear_radius),
+  // not counted in dynamic_voxels.
+  size_t track_cleared_voxels = 0;
   size_t sparse_voxels = 0;
   size_t map_points_removed = 0;
   size_t map_points_kept = 0;
@@ -143,6 +228,41 @@ struct Measurements
   std::string octomap_error;          // why a requested tree was not written; "" otherwise
   double elapsed_s = 0.0;
 };
+
+// Every field of Measurements by its key in the sidecar's "measurements", in
+// that document's order: what recipe::ok() writes and clean_map's DONE line
+// prints. The two sentences are written only when there is one.
+struct MeasurementField
+{
+  const char * key;
+  std::variant<
+    size_t Measurements::*, bool Measurements::*, double Measurements::*,
+    std::string Measurements::*>
+    member;
+};
+inline const std::array<MeasurementField, 21> kMeasurementFields = {{
+  {"keyframes", &Measurements::keyframes},
+  {"skipped_patches", &Measurements::skipped_patches},
+  {"points", &Measurements::points},
+  {"clipped_rays", &Measurements::clipped_rays},
+  {"sessions", &Measurements::sessions},
+  {"sessions_warning", &Measurements::sessions_warning},
+  {"dynamic_voxels", &Measurements::dynamic_voxels},
+  {"session_kept_voxels", &Measurements::session_kept_voxels},
+  {"track_cleared_voxels", &Measurements::track_cleared_voxels},
+  {"sparse_voxels", &Measurements::sparse_voxels},
+  {"map_points_removed", &Measurements::map_points_removed},
+  {"map_points_kept", &Measurements::map_points_kept},
+  {"octomap_written", &Measurements::octomap_written},
+  {"octomap_leaves", &Measurements::octomap_leaves},
+  {"octomap_occupied_leaves", &Measurements::octomap_occupied_leaves},
+  {"octomap_free_leaves", &Measurements::octomap_free_leaves},
+  {"octomap_unknown_voxels", &Measurements::octomap_unknown_voxels},
+  {"octomap_floor_restored", &Measurements::octomap_floor_restored},
+  {"octomap_floor_filled", &Measurements::octomap_floor_filled},
+  {"octomap_error", &Measurements::octomap_error},
+  {"elapsed_s", &Measurements::elapsed_s},
+}};
 
 // (stage, keyframes done in it, keyframes in poses.txt) -> keep going? Stages
 // "hits", "misses", "map", called per keyframe; false stops the clean with
@@ -165,7 +285,9 @@ public:
 // A save into dir mid-clean changes poses.txt's fingerprint and fails this
 // one ("superseded") rather than rename the OLD save's outputs over it.
 // Throws InputError or std::runtime_error naming files relative to dir only:
-// what() lands in the sidecar, which must hold no absolute path.
+// what() lands in the sidecar, which must hold no absolute path. Throws
+// std::invalid_argument, before anything is read, for params whose
+// missingBodyParam() is not nullptr.
 bool clean(
   const std::filesystem::path & dir, const Params & params, Measurements & out,
   const Progress & progress = {});

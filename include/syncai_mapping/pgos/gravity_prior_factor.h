@@ -5,6 +5,9 @@
 
 #include <functional>
 
+namespace syncai_mapping
+{
+
 /**
  * Unary factor pinning one keyframe's tilt (roll / pitch w.r.t. gravity) to the LIO estimate;
  * yaw and position stay free.
@@ -50,3 +53,5 @@ public:
 private:
   gtsam::Vector3 m_up;
 };
+
+}  // namespace syncai_mapping

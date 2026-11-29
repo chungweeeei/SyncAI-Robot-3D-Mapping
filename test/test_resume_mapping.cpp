@@ -16,6 +16,8 @@
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "synthetic_hall.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 using namespace synthetic_hall;
@@ -197,16 +199,6 @@ TEST(ResumeMapping, SolvesWithoutTiltAnchors)
   config.keyframe_tilt_sigma_deg = 0.0;
   const ResumeResult r = resume(config, 0.0006, 0.0);
   print("no tilt anchors", r);
-  expectResumed(r);
-}
-
-// The 6-DOF loop edge against a constant target: a prior at target * measurement.
-TEST(ResumeMapping, SixDofLoopsAgainstTheSavedMap)
-{
-  PoseGraphOptimizerConfig config = baseConfig();
-  config.loop_planar_correction = false;
-  const ResumeResult r = resume(config, 0.0006, 0.0);
-  print("6-DOF loops", r);
   expectResumed(r);
 }
 

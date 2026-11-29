@@ -5,6 +5,11 @@ install/
 log/
 compile_commands.json
 
+# Written beside launch/*.py by any host Python that imports them; `install(DIRECTORY launch ...)`
+# would ship it
+__pycache__/
+*.pyc
+
 # Editors / OS
 .DS_Store
 .vscode/

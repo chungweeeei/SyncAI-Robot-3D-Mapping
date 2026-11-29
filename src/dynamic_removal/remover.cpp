@@ -38,6 +38,13 @@ struct PoseLine
   double tx, ty, tz, qw, qx, qy, qz;
 };
 
+// The 1 m cell of (x, y), as a key: what the per-cell caches of nearby
+// keyframes are looked up by (the local floor, the floor fill's path test).
+long long cellKey(double x, double y)
+{
+  return ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+}
+
 // A keyframe's xy and the floor height under it (z - lidar_height).
 struct FloorRef
 {
@@ -199,11 +206,6 @@ struct RunCounts
   }
 };
 
-fs::path tmpPath(const fs::path & dir, const char * name)
-{
-  return dir / (std::string(name) + ".tmp");
-}
-
 void savePcd(const fs::path & tmp, const pcl::PointCloud<pcl::PointXYZI> & cloud)
 {
   // pcl's what() holds the absolute path, and this text lands in the sidecar.
@@ -275,7 +277,7 @@ size_t fillFloor(
   // Keyframes within r of a 1 m cell, cached per cell.
   std::unordered_map<long long, std::vector<FloorRef>> near;
   auto nearPath = [&](double x, double y, double fz) {
-    const long long k = ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+    const long long k = cellKey(x, y);
     auto it = near.find(k);
     if (it == near.end()) {
       const double cx = std::floor(x) + .5, cy = std::floor(y) + .5, reach = r + 0.75;
@@ -373,92 +375,163 @@ size_t fillFloor(
   return filled;
 }
 
-bool cleanImpl(
-  const fs::path & dir, const Params & params, Measurements & out, const Progress & progress)
+// The local floor (Clean::localFloor): a nearby keyframe's floor, per 1 m cell
+// within floor_radius; one global level fails on sites whose floor changes
+// height. Only keyframes whose floor is at or below the voxel (within
+// floor_band) qualify; of those the highest level (within kStoreyTol), and of
+// that level the nearest in xy. The xy-nearest alone is often upstairs when
+// the voxel is under 2F.
+//
+// Up to dynamic_max_height above the nearest qualifying keyframe's floor, a
+// level competes only with a keyframe within kLevelReach of that distance:
+// "highest" is meant for a storey overhead, whose path runs nearby, not a
+// stair landing metres away, which would put a corridor's people inside its
+// floor band.
+constexpr double kStoreyTol = 1.0;   // m; well under any storey height
+constexpr double kLevelReach = 3.0;  // m
+
+// The robot's own path (Clean::sweptByTrack): the voxels its body swept
+// (Params::track_clear_radius). Per pair of consecutive keyframes of one run,
+// the columns within the radius of the segment between them, from the
+// interpolated floor + floor_band up to floor + track_clear_height. A segment
+// longer than kTrackMaxSegment is a jump (a relocalised or resumed start), not
+// a walk; one on a stretch whose height varies by more than kTrackLevelTol
+// within kTrackLevelWindow keyframes either side is on stairs or a landing,
+// where the keyframe's floor (z - lidar_height) is not the tread under the
+// body, and a tread would fall inside the band.
+constexpr double kTrackMaxSegment = 1.0;  // m; keyframes are ~0.5 m apart
+constexpr double kTrackLevelTol = 0.1;    // m
+constexpr size_t kTrackLevelWindow = 8;   // keyframes either side
+
+// One clean of one save directory: the state its passes share, and the passes
+// in the order run() makes them. A pass that returns bool returns false when
+// the Progress callback stopped the clean.
+struct Clean
 {
-  const auto t0 = std::chrono::steady_clock::now();
+  Clean(const fs::path & dir, const Params & params, Measurements & out, const Progress & progress)
+  : dir(dir), params(params), out(out), progress(progress), tree(params.voxel_size)
+  {
+  }
+
+  const fs::path & dir;
+  const Params & params;
+  Measurements & out;
+  const Progress & progress;
+
+  const std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
   const fs::path poses_path = dir / "poses.txt";
+  // "The save this clean started from", taken before anything is read.
   const Fingerprint started_from = fingerprint(poses_path);
   std::vector<PoseLine> poses;
   std::vector<FloorRef> floors;
-  readPoses(poses_path, params.lidar_height, poses, floors);
-
-  // The mapping runs behind poses.txt: one, or a resumed map's sessions.json.
-  // A file that does not fit this poses.txt (readPoses skips a row it cannot
-  // parse, which shifts every index after it) is not used at all.
+  // First keyframe of each mapping run: {0}, or a resumed map's sessions.json.
   std::vector<size_t> run_starts = {0};
-  {
-    std::error_code ec;
-    std::string why;
-    if (
-      fs::exists(dir / kSessionsFile, ec) &&
-      !readSessions(dir / kSessionsFile, poses.size(), run_starts, why)) {
-      out.sessions_warning =
-        std::string(kSessionsFile) + " ignored (" + why + "); cleaned as one run";
-    }
-  }
   RunCounts runs;
-  runs.runs = run_starts.size();
-  out.sessions = runs.runs;
-  auto runOf = [&](size_t pose_index) {
+  // Key arithmetic and ray traversal, and with params.octomap the tree itself.
+  // Not const: computeDiscreteUpdate uses scratch members.
+  octomap::OcTree tree;
+  const double band = params.floor_band, dyn_band = params.floor_band_dynamic,
+               maxh = params.dynamic_max_height, rad = params.floor_radius;
+  CountMap counts;
+  // The tree is (still) being built: Params::octomap, until dropTree().
+  bool building = params.octomap;
+  // localFloor's cache: the floors of the keyframes near a 1 m cell.
+  struct CellFloor
+  {
+    double f, d2;
+  };
+  std::unordered_map<long long, std::vector<CellFloor>> cell_floors;  // ascending f
+
+  size_t runOf(size_t pose_index) const
+  {
     return static_cast<size_t>(
              std::upper_bound(run_starts.begin(), run_starts.end(), pose_index) -
              run_starts.begin()) -
            1;
-  };
+  }
 
-  // Key arithmetic and ray traversal, and with params.octomap the tree itself.
-  // Not const: computeDiscreteUpdate uses scratch members.
-  octomap::OcTree tree(params.voxel_size);
-  const double band = params.floor_band, dyn_band = params.floor_band_dynamic,
-               maxh = params.dynamic_max_height, rad = params.floor_radius;
-  CountMap counts;
-  auto countsOf = [&](const octomap::OcTreeKey & k) -> Counts & {
+  Counts & countsOf(const octomap::OcTreeKey & k)
+  {
     const auto [it, fresh] = counts.try_emplace(k);
     if (fresh && runs.split()) it->second.slot = runs.addSlot();
     return it->second;
-  };
+  }
+
+  // The tree is given up, never the clean: out.octomap_error says why.
+  void dropTree(const std::string & why)
+  {
+    building = false;
+    tree.clear();
+    std::error_code ec;
+    fs::remove(tmpPath(dir, kOctomapFile), ec);
+    out.octomap_error = why;
+  }
+
+  void readInput()
+  {
+    readPoses(poses_path, params.lidar_height, poses, floors);
+
+    // The mapping runs behind poses.txt: one, or a resumed map's sessions.json.
+    // A file that does not fit this poses.txt (readPoses skips a row it cannot
+    // parse, which shifts every index after it) is not used at all.
+    {
+      std::error_code ec;
+      std::string why;
+      if (
+        fs::exists(dir / kSessionsFile, ec) &&
+        !readSessions(dir / kSessionsFile, poses.size(), run_starts, why)) {
+        out.sessions_warning =
+          std::string(kSessionsFile) + " ignored (" + why + "); cleaned as one run";
+      }
+    }
+    runs.runs = run_starts.size();
+    out.sessions = runs.runs;
+  }
 
   // ---- Pass 1: hits ----
   //
   // The ray origin is the keyframe (IMU) pose, ~5 cm from the lidar's: under
   // one voxel, so the extrinsic is not applied.
-  for (size_t i = 0; i < poses.size(); ++i) {
-    const PoseLine & p = poses[i];
-    const size_t run = runOf(i);
-    pcl::PointCloud<pcl::PointXYZI> cloud;
-    Eigen::Quaterniond q;
-    Eigen::Vector3d t;
-    if (!loadPatch(dir, p, cloud, q, t)) {
-      ++out.skipped_patches;
-      continue;
+  bool countHits()
+  {
+    for (size_t i = 0; i < poses.size(); ++i) {
+      const PoseLine & p = poses[i];
+      const size_t run = runOf(i);
+      pcl::PointCloud<pcl::PointXYZI> cloud;
+      Eigen::Quaterniond q;
+      Eigen::Vector3d t;
+      if (!loadPatch(dir, p, cloud, q, t)) {
+        ++out.skipped_patches;
+        continue;
+      }
+      const Scan scan = worldScan(cloud, q, t, params);
+      const octomap::point3d origin(p.tx, p.ty, p.tz);
+      octomap::KeySet hit_keys, clipped_keys;  // once per scan
+      for (const auto & w : scan.endpoints) {
+        if (params.max_range > 0.0 && (w - origin).norm() > params.max_range) continue;
+        octomap::OcTreeKey k;
+        if (tree.coordToKeyChecked(w, k)) hit_keys.insert(k);
+      }
+      for (const auto & w : scan.clipped_hits) {
+        octomap::OcTreeKey k;
+        if (tree.coordToKeyChecked(w, k)) clipped_keys.insert(k);
+      }
+      for (const auto & k : hit_keys) {
+        Counts & c = countsOf(k);
+        ++c.hits;
+        if (runs.split()) ++runs.hits[size_t(c.slot) * runs.runs + run];
+      }
+      for (const auto & k : clipped_keys) ++countsOf(k).clipped;
+      out.clipped_rays += scan.clipped_ends.size();
+      out.points += scan.endpoints.size() + scan.clipped_ends.size();
+      ++out.keyframes;
+      if (progress && !progress("hits", out.keyframes + out.skipped_patches, poses.size())) {
+        return false;
+      }
     }
-    const Scan scan = worldScan(cloud, q, t, params);
-    const octomap::point3d origin(p.tx, p.ty, p.tz);
-    octomap::KeySet hit_keys, clipped_keys;  // once per scan
-    for (const auto & w : scan.endpoints) {
-      if (params.max_range > 0.0 && (w - origin).norm() > params.max_range) continue;
-      octomap::OcTreeKey k;
-      if (tree.coordToKeyChecked(w, k)) hit_keys.insert(k);
-    }
-    for (const auto & w : scan.clipped_hits) {
-      octomap::OcTreeKey k;
-      if (tree.coordToKeyChecked(w, k)) clipped_keys.insert(k);
-    }
-    for (const auto & k : hit_keys) {
-      Counts & c = countsOf(k);
-      ++c.hits;
-      if (runs.split()) ++runs.hits[size_t(c.slot) * runs.runs + run];
-    }
-    for (const auto & k : clipped_keys) ++countsOf(k).clipped;
-    out.clipped_rays += scan.clipped_ends.size();
-    out.points += scan.endpoints.size() + scan.clipped_ends.size();
-    ++out.keyframes;
-    if (progress && !progress("hits", out.keyframes + out.skipped_patches, poses.size())) {
-      return false;
-    }
+    if (out.keyframes == 0) throw InputError("no patch under patches/ could be read");
+    return true;
   }
-  if (out.keyframes == 0) throw InputError("no patch under patches/ could be read");
 
   // ---- Pass 2: misses, and the tree ----
   //
@@ -470,67 +543,45 @@ bool cleanImpl(
   // updated once, before the write) and not pruned along the way, which
   // roughly doubled the time for a modest peak saving. Out of memory drops
   // the tree, never the clean: the 2D map is made from map.pcd.
-  bool building = params.octomap;
-  auto dropTree = [&](const std::string & why) {
-    building = false;
-    tree.clear();
-    std::error_code ec;
-    fs::remove(tmpPath(dir, kOctomapFile), ec);
-    out.octomap_error = why;
-  };
-  size_t done = 0;
-  runs.misses.assign(runs.hits.size(), 0);
-  for (size_t i = 0; i < poses.size(); ++i) {
-    const PoseLine & p = poses[i];
-    const size_t run = runOf(i);
-    pcl::PointCloud<pcl::PointXYZI> cloud;
-    Eigen::Quaterniond q;
-    Eigen::Vector3d t;
-    if (loadPatch(dir, p, cloud, q, t)) {
-      octomap::KeySet free_cells, occupied_cells;
-      castScan(
-        tree, worldScan(cloud, q, t, params), octomap::point3d(p.tx, p.ty, p.tz), params.max_range,
-        free_cells, occupied_cells);
-      for (const auto & k : free_cells) {
-        auto it = counts.find(k);
-        if (it == counts.end()) continue;
-        ++it->second.misses;
-        if (runs.split()) ++runs.misses[size_t(it->second.slot) * runs.runs + run];
-      }
-      if (building) {
-        try {
-          for (const auto & k : free_cells) tree.updateNode(k, false, true);
-          for (const auto & k : occupied_cells) tree.updateNode(k, true, true);
-        } catch (const std::bad_alloc &) {
-          dropTree("out of memory building the tree; try a coarser voxel_size");
+  bool countMisses()
+  {
+    size_t done = 0;
+    runs.misses.assign(runs.hits.size(), 0);
+    for (size_t i = 0; i < poses.size(); ++i) {
+      const PoseLine & p = poses[i];
+      const size_t run = runOf(i);
+      pcl::PointCloud<pcl::PointXYZI> cloud;
+      Eigen::Quaterniond q;
+      Eigen::Vector3d t;
+      if (loadPatch(dir, p, cloud, q, t)) {
+        octomap::KeySet free_cells, occupied_cells;
+        castScan(
+          tree, worldScan(cloud, q, t, params), octomap::point3d(p.tx, p.ty, p.tz),
+          params.max_range, free_cells, occupied_cells);
+        for (const auto & k : free_cells) {
+          auto it = counts.find(k);
+          if (it == counts.end()) continue;
+          ++it->second.misses;
+          if (runs.split()) ++runs.misses[size_t(it->second.slot) * runs.runs + run];
+        }
+        if (building) {
+          try {
+            for (const auto & k : free_cells) tree.updateNode(k, false, true);
+            for (const auto & k : occupied_cells) tree.updateNode(k, true, true);
+          } catch (const std::bad_alloc &) {
+            dropTree("out of memory building the tree; try a coarser voxel_size");
+          }
         }
       }
+      if (progress && !progress("misses", ++done, poses.size())) return false;
     }
-    if (progress && !progress("misses", ++done, poses.size())) return false;
+    return true;
   }
 
-  // ---- The local floor ----
-  //
-  // A nearby keyframe's floor, per 1 m cell within floor_radius; one global
-  // level fails on sites whose floor changes height. Only keyframes whose
-  // floor is at or below the voxel (within floor_band) qualify; of those the
-  // highest level (within kLevelTol), and of that level the nearest in xy.
-  // The xy-nearest alone is often upstairs when the voxel is under 2F.
-  //
-  // Up to dynamic_max_height above the nearest qualifying keyframe's floor, a
-  // level competes only with a keyframe within kLevelReach of that distance:
-  // "highest" is meant for a storey overhead, whose path runs nearby, not a
-  // stair landing metres away, which would put a corridor's people inside
-  // its floor band.
-  constexpr double kLevelTol = 1.0;    // m; well under any storey height
-  constexpr double kLevelReach = 3.0;  // m
-  struct CellFloor
+  // NaN where no keyframe's floor qualifies (see kStoreyTol above).
+  double localFloor(double x, double y, double z)
   {
-    double f, d2;
-  };
-  std::unordered_map<long long, std::vector<CellFloor>> cell_floors;  // ascending f
-  auto localFloor = [&](double x, double y, double z) {
-    const long long k = ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+    const long long k = cellKey(x, y);
     auto it = cell_floors.find(k);
     if (it == cell_floors.end()) {
       const double cx = std::floor(x) + .5, cy = std::floor(y) + .5;
@@ -574,60 +625,116 @@ bool cleanImpl(
     double best = std::numeric_limits<double>::max(), fz = NAN;
     for (auto c = hi; c != v.begin();) {
       --c;
-      if (c->f < top - kLevelTol) break;
+      if (c->f < top - kStoreyTol) break;
       if (c->d2 <= reach2 && c->d2 < best) {
         best = c->d2;
         fz = c->f;
       }
     }
     return fz;
-  };
+  }
 
-  // ---- Classify ----
-  auto seenThrough = [&](uint32_t hits, uint32_t misses) {
-    return params.dynamic_min_miss > 0 && hits > 0 && misses >= (uint32_t)params.dynamic_min_miss &&
-           misses >= params.dynamic_miss_ratio * hits;
-  };
-  // A resumed map: whether the voxel, seen through over all its runs, stands
-  // from some later run on -- hit there by enough scans not to be a one-off
-  // (the sparse rule's count) and not seen through by that run or any after
-  // it. Something that arrived between two runs does; a person does not, in
-  // whichever run they walked; something that left has no hit in a later run
-  // to stand on. Counting back from the last run, each step adds one more
-  // run's scans to both sides.
-  //
-  // What it cannot tell apart, like the rule within one run: a person who
-  // stood still for every scan a later run took of that place is a thing
-  // that arrived.
-  auto standsSinceALaterRun = [&](const Counts & c) {
-    const uint32_t enough = static_cast<uint32_t>(std::max(1, params.sparse_min_hits));
-    uint32_t hits = 0, misses = 0;
-    for (size_t r = runs.runs; r-- > 1;) {
-      hits += runs.hits[size_t(c.slot) * runs.runs + r];
-      misses += runs.misses[size_t(c.slot) * runs.runs + r];
-      if (hits >= enough && !seenThrough(hits, misses)) return true;
-    }
-    return false;
-  };
-  for (auto & [key, c] : counts) {
-    const octomap::point3d v = tree.keyToCoord(key);
-    const double fz = localFloor(v.x(), v.y(), v.z());
-    bool dynamic = false;
-    if (seenThrough(c.hits, c.misses)) {
-      dynamic = !std::isnan(fz) && v.z() >= fz + dyn_band && v.z() <= fz + maxh;
-      if (dynamic && runs.split() && standsSinceALaterRun(c)) {
-        dynamic = false;
-        c.session_kept = true;
-        ++out.session_kept_voxels;
+  // See kTrackMaxSegment above. Empty with the rule off.
+  octomap::KeySet sweptByTrack() const
+  {
+    octomap::KeySet swept;
+    if (params.track_clear_radius > 0.0 && params.track_clear_height > band) {
+      const double r = params.track_clear_radius, res = params.voxel_size;
+      for (size_t i = 0; i + 1 < poses.size(); ++i) {
+        if (runOf(i) != runOf(i + 1)) continue;
+        const PoseLine & a = poses[i];
+        const PoseLine & b = poses[i + 1];
+        const double dx = b.tx - a.tx, dy = b.ty - a.ty, len2 = dx * dx + dy * dy;
+        if (len2 > kTrackMaxSegment * kTrackMaxSegment) continue;
+        double zlo = a.tz, zhi = a.tz;
+        const size_t w0 = i >= kTrackLevelWindow ? i - kTrackLevelWindow : 0;
+        const size_t w1 = std::min(poses.size() - 1, i + 1 + kTrackLevelWindow);
+        for (size_t j = w0; j <= w1; ++j) {
+          zlo = std::min(zlo, poses[j].tz);
+          zhi = std::max(zhi, poses[j].tz);
+        }
+        if (zhi - zlo > kTrackLevelTol) continue;
+        const double x0 = std::min(a.tx, b.tx) - r, x1 = std::max(a.tx, b.tx) + r;
+        const double y0 = std::min(a.ty, b.ty) - r, y1 = std::max(a.ty, b.ty) + r;
+        for (double x = (std::floor(x0 / res) + 0.5) * res; x <= x1; x += res) {
+          for (double y = (std::floor(y0 / res) + 0.5) * res; y <= y1; y += res) {
+            const double t =
+              len2 > 0.0 ? std::clamp(((x - a.tx) * dx + (y - a.ty) * dy) / len2, 0.0, 1.0) : 0.0;
+            const double ex = x - (a.tx + t * dx), ey = y - (a.ty + t * dy);
+            if (ex * ex + ey * ey > r * r) continue;
+            const double floor = a.tz + t * (b.tz - a.tz) - params.lidar_height;
+            const double zb = floor + band, zt = floor + params.track_clear_height;
+            for (double z = (std::floor(zb / res) + 0.5) * res; z <= zt; z += res) {
+              if (z < zb) continue;
+              octomap::OcTreeKey k;
+              if (tree.coordToKeyChecked(x, y, z, k)) swept.insert(k);
+            }
+          }
+        }
       }
     }
-    const bool on_floor = !std::isnan(fz) && std::fabs(v.z() - fz) <= band;
-    c.on_floor = on_floor;
-    const bool sparse = !dynamic && !on_floor && params.sparse_min_hits > 1 &&
-                        c.hits + c.clipped < (uint32_t)params.sparse_min_hits;
-    if (!dynamic && !sparse) continue;
-    c.removed = true;
-    (dynamic ? out.dynamic_voxels : out.sparse_voxels)++;
+    return swept;
+  }
+
+  void classify(const octomap::KeySet & swept)
+  {
+    const uint32_t track_min_miss = static_cast<uint32_t>(std::max(1, params.dynamic_min_miss));
+
+    auto seenThrough = [&](uint32_t hits, uint32_t misses) {
+      return params.dynamic_min_miss > 0 && hits > 0 &&
+             misses >= (uint32_t)params.dynamic_min_miss &&
+             misses >= params.dynamic_miss_ratio * hits;
+    };
+    // A resumed map: whether the voxel, seen through over all its runs, stands
+    // from some later run on -- hit there by enough scans not to be a one-off
+    // (the sparse rule's count) and not seen through by that run or any after
+    // it. Something that arrived between two runs does; a person does not, in
+    // whichever run they walked; something that left has no hit in a later run
+    // to stand on. Counting back from the last run, each step adds one more
+    // run's scans to both sides.
+    //
+    // What it cannot tell apart, like the rule within one run: a person who
+    // stood still for every scan a later run took of that place is a thing
+    // that arrived.
+    auto standsSinceALaterRun = [&](const Counts & c) {
+      const uint32_t enough = static_cast<uint32_t>(std::max(1, params.sparse_min_hits));
+      uint32_t hits = 0, misses = 0;
+      for (size_t r = runs.runs; r-- > 1;) {
+        hits += runs.hits[size_t(c.slot) * runs.runs + r];
+        misses += runs.misses[size_t(c.slot) * runs.runs + r];
+        if (hits >= enough && !seenThrough(hits, misses)) return true;
+      }
+      return false;
+    };
+    for (auto & [key, c] : counts) {
+      const octomap::point3d v = tree.keyToCoord(key);
+      const double fz = localFloor(v.x(), v.y(), v.z());
+      bool dynamic = false;
+      if (seenThrough(c.hits, c.misses)) {
+        dynamic = !std::isnan(fz) && v.z() >= fz + dyn_band && v.z() <= fz + maxh;
+        if (dynamic && runs.split() && standsSinceALaterRun(c)) {
+          dynamic = false;
+          c.session_kept = true;
+          ++out.session_kept_voxels;
+        }
+      }
+      const bool on_floor = !std::isnan(fz) && std::fabs(v.z() - fz) <= band;
+      c.on_floor = on_floor;
+      // On the robot's own path, seen through at least once: removed, and free
+      // in the tree (misses > 0), however often it was hit.
+      if (
+        !dynamic && !c.session_kept && c.misses >= track_min_miss && swept.count(key) &&
+        !(runs.split() && standsSinceALaterRun(c))) {
+        c.removed = true;
+        ++out.track_cleared_voxels;
+        continue;
+      }
+      const bool sparse = !dynamic && !on_floor && params.sparse_min_hits > 1 &&
+                          c.hits + c.clipped < (uint32_t)params.sparse_min_hits;
+      if (!dynamic && !sparse) continue;
+      c.removed = true;
+      (dynamic ? out.dynamic_voxels : out.sparse_voxels)++;
+    }
   }
 
   // ---- The tree: cleaned, written, freed ----
@@ -647,45 +754,51 @@ bool cleanImpl(
   // the threshold, and the planner would walk through what map.pcd shows.
   //
   // Freed before pass 3 so the tree and the map cloud never coexist.
-  if (building && progress && !progress("tree", 0, 0)) return false;
-  if (building) {
-    try {
-      const float free_log = tree.getClampingThresMinLog();
-      const float occupied_log = tree.getClampingThresMaxLog();
-      for (const auto & [key, c] : counts) {
-        if (c.hits == 0) continue;
-        if (!c.removed) {
-          if (!c.on_floor && !c.session_kept) continue;
-          if (c.on_floor) {
-            const auto * node = tree.search(key);
-            if (node && !tree.isNodeOccupied(node)) ++out.octomap_floor_restored;
+  bool finishTree()
+  {
+    if (building && progress && !progress("tree", 0, 0)) return false;
+    if (building) {
+      try {
+        const float free_log = tree.getClampingThresMinLog();
+        const float occupied_log = tree.getClampingThresMaxLog();
+        for (const auto & [key, c] : counts) {
+          if (c.hits == 0) continue;
+          if (!c.removed) {
+            if (!c.on_floor && !c.session_kept) continue;
+            if (c.on_floor) {
+              const auto * node = tree.search(key);
+              if (node && !tree.isNodeOccupied(node)) ++out.octomap_floor_restored;
+            }
+            tree.setNodeValue(key, occupied_log, true);
+          } else if (c.misses > 0) {
+            tree.setNodeValue(key, free_log, true);
+          } else {
+            tree.deleteNode(key);
+            ++out.octomap_unknown_voxels;
           }
-          tree.setNodeValue(key, occupied_log, true);
-        } else if (c.misses > 0) {
-          tree.setNodeValue(key, free_log, true);
+        }
+        if (params.floor_fill_radius > 0.0) {
+          out.octomap_floor_filled = fillFloor(
+            tree, counts, floors, params,
+            [this](double x, double y, double z) { return localFloor(x, y, z); });
+        }
+        tree.updateInnerOccupancy();
+        // writeBinary converts to max-likelihood and prunes in place, so the
+        // counts below are of what was written.
+        if (tree.writeBinary(tmpPath(dir, kOctomapFile).string())) {
+          for (auto it = tree.begin_leafs(); it != tree.end_leafs(); ++it) {
+            ++out.octomap_leaves;
+            (tree.isNodeOccupied(*it) ? out.octomap_occupied_leaves : out.octomap_free_leaves)++;
+          }
+          tree.clear();
         } else {
-          tree.deleteNode(key);
-          ++out.octomap_unknown_voxels;
+          dropTree(std::string("cannot write ") + kOctomapFile);
         }
+      } catch (const std::bad_alloc &) {
+        dropTree("out of memory finishing the tree; try a coarser voxel_size");
       }
-      if (params.floor_fill_radius > 0.0) {
-        out.octomap_floor_filled = fillFloor(tree, counts, floors, params, localFloor);
-      }
-      tree.updateInnerOccupancy();
-      // writeBinary converts to max-likelihood and prunes in place, so the
-      // counts below are of what was written.
-      if (tree.writeBinary(tmpPath(dir, kOctomapFile).string())) {
-        for (auto it = tree.begin_leafs(); it != tree.end_leafs(); ++it) {
-          ++out.octomap_leaves;
-          (tree.isNodeOccupied(*it) ? out.octomap_occupied_leaves : out.octomap_free_leaves)++;
-        }
-        tree.clear();
-      } else {
-        dropTree(std::string("cannot write ") + kOctomapFile);
-      }
-    } catch (const std::bad_alloc &) {
-      dropTree("out of memory finishing the tree; try a coarser voxel_size");
     }
+    return true;
   }
 
   // ---- Pass 3: map.pcd without the removed voxels ----
@@ -693,57 +806,81 @@ bool cleanImpl(
   // The same concatenation pgo's saveMapsCB writes (every patch, poses.txt
   // order, no min_range cut or voxel filter) minus the removed voxels' points.
   // poses.txt's 6 significant digits are sub-millimetre at site scale.
-  pcl::PointCloud<pcl::PointXYZI> map;
-  done = 0;
-  for (const auto & p : poses) {
-    pcl::PointCloud<pcl::PointXYZI> cloud, world;
-    Eigen::Quaterniond q;
-    Eigen::Vector3d t;
-    if (loadPatch(dir, p, cloud, q, t)) {
-      pcl::transformPointCloud(cloud, world, t, q);
-      map.reserve(map.size() + world.size());
-      for (size_t i = 0; i < cloud.size(); ++i) {
-        // Pass 1's double arithmetic, so a point lands in its counted voxel.
-        const auto & b = cloud[i];
-        const Eigen::Vector3d w = q * Eigen::Vector3d(b.x, b.y, b.z) + t;
-        octomap::OcTreeKey key;
-        if (tree.coordToKeyChecked(w.x(), w.y(), w.z(), key)) {
-          auto it = counts.find(key);
-          if (it != counts.end() && it->second.removed) {
-            ++out.map_points_removed;
-            continue;
+  bool writeMap()
+  {
+    pcl::PointCloud<pcl::PointXYZI> map;
+    size_t done = 0;
+    for (const auto & p : poses) {
+      pcl::PointCloud<pcl::PointXYZI> cloud, world;
+      Eigen::Quaterniond q;
+      Eigen::Vector3d t;
+      if (loadPatch(dir, p, cloud, q, t)) {
+        pcl::transformPointCloud(cloud, world, t, q);
+        map.reserve(map.size() + world.size());
+        for (size_t i = 0; i < cloud.size(); ++i) {
+          // Pass 1's double arithmetic, so a point lands in its counted voxel.
+          const auto & b = cloud[i];
+          const Eigen::Vector3d w = q * Eigen::Vector3d(b.x, b.y, b.z) + t;
+          octomap::OcTreeKey key;
+          if (tree.coordToKeyChecked(w.x(), w.y(), w.z(), key)) {
+            auto it = counts.find(key);
+            if (it != counts.end() && it->second.removed) {
+              ++out.map_points_removed;
+              continue;
+            }
           }
+          map.push_back(world[i]);
         }
-        map.push_back(world[i]);
+      }
+      if (progress && !progress("map", ++done, poses.size())) return false;
+    }
+    out.map_points_kept = map.size();
+    if (map.empty()) throw std::runtime_error("cleaned map.pcd would be empty");
+    if (progress && !progress("write", 0, 0)) return false;
+    savePcd(tmpPath(dir, kMapFile), map);
+    return true;
+  }
+
+  // The renames, last: a clean that was stopped or failed has changed nothing.
+  void commit()
+  {
+    // A newer save replaced poses.txt: don't rename the OLD save's outputs over it.
+    if (!(fingerprint(poses_path) == started_from)) {
+      throw std::runtime_error("superseded: poses.txt changed during the clean (a newer save)");
+    }
+    std::error_code ec;
+    fs::rename(tmpPath(dir, kMapFile), dir / kMapFile, ec);
+    if (ec)
+      throw std::runtime_error(std::string("cannot rename ") + kMapFile + ": " + ec.message());
+    if (building) {
+      fs::rename(tmpPath(dir, kOctomapFile), dir / kOctomapFile, ec);
+      if (ec) {
+        dropTree(std::string("cannot rename ") + kOctomapFile + ": " + ec.message());
+      } else {
+        out.octomap_written = true;
+        // The new tree is the one apply_octomap_edits starts from; the copy it
+        // set aside of the old one would have it patch a stale tree.
+        fs::remove(dir / edits::kRawOctomapFile, ec);
       }
     }
-    if (progress && !progress("map", ++done, poses.size())) return false;
+    out.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   }
-  out.map_points_kept = map.size();
-  if (map.empty()) throw std::runtime_error("cleaned map.pcd would be empty");
-  if (progress && !progress("write", 0, 0)) return false;
-  savePcd(tmpPath(dir, kMapFile), map);
 
-  // A newer save replaced poses.txt: don't rename the OLD save's outputs over it.
-  if (!(fingerprint(poses_path) == started_from)) {
-    throw std::runtime_error("superseded: poses.txt changed during the clean (a newer save)");
+  bool run()
+  {
+    readInput();
+    if (!countHits() || !countMisses()) return false;
+    classify(sweptByTrack());
+    if (!finishTree() || !writeMap()) return false;
+    commit();
+    return true;
   }
-  std::error_code ec;
-  fs::rename(tmpPath(dir, kMapFile), dir / kMapFile, ec);
-  if (ec) throw std::runtime_error(std::string("cannot rename ") + kMapFile + ": " + ec.message());
-  if (building) {
-    fs::rename(tmpPath(dir, kOctomapFile), dir / kOctomapFile, ec);
-    if (ec) {
-      dropTree(std::string("cannot rename ") + kOctomapFile + ": " + ec.message());
-    } else {
-      out.octomap_written = true;
-      // The new tree is the one apply_octomap_edits starts from; the copy it
-      // set aside of the old one would have it patch a stale tree.
-      fs::remove(dir / edits::kRawOctomapFile, ec);
-    }
-  }
-  out.elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-  return true;
+};
+
+bool cleanImpl(
+  const fs::path & dir, const Params & params, Measurements & out, const Progress & progress)
+{
+  return Clean(dir, params, out, progress).run();
 }
 
 }  // namespace
@@ -753,6 +890,12 @@ bool clean(
   const Progress & progress)
 {
   out = Measurements{};
+  // NaN compares false with everything: an unset min_range would cut nothing, an unset
+  // lidar_height leave every voxel without a floor, and the clean would still "succeed".
+  if (const char * key = missingBodyParam(params)) {
+    throw std::invalid_argument(
+      std::string(key) + " is not set: it is the robot's body and has no default");
+  }
   auto removeTmp = [&]() {
     for (const char * name : {kMapFile, kOctomapFile}) {
       std::error_code ec;

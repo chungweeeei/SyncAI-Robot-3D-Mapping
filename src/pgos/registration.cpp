@@ -8,14 +8,12 @@
 #include <cmath>
 #include <vector>
 
+namespace syncai_mapping
+{
+
 M3D yawRotation(double yaw)
 {
   return Eigen::AngleAxisd(yaw, V3D::UnitZ()).toRotationMatrix();
-}
-
-double yawOf(const M3D & r)
-{
-  return std::atan2(r(1, 0), r(0, 0));
 }
 
 M4D toMatrix(const M3D & r, const V3D & t)
@@ -124,3 +122,5 @@ bool registerAndScore(
   }
   return true;
 }
+
+}  // namespace syncai_mapping

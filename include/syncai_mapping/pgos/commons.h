@@ -4,17 +4,16 @@
 
 #include <Eigen/Eigen>
 
+namespace syncai_mapping
+{
+
 using PointType = pcl::PointXYZI;
 using CloudType = pcl::PointCloud<PointType>;
-using PointVec = std::vector<PointType, Eigen::aligned_allocator<PointType>>;
 
 using M3D = Eigen::Matrix3d;
 using V3D = Eigen::Vector3d;
-using M3F = Eigen::Matrix3f;
-using V3F = Eigen::Vector3f;
 using M4F = Eigen::Matrix4f;
 using M4D = Eigen::Matrix4d;
-using V4F = Eigen::Vector4f;
 
 struct PoseWithTime
 {
@@ -24,7 +23,6 @@ struct PoseWithTime
   uint32_t nsec;
   double second;
   void setTime(int32_t sec, uint32_t nsec);
-  // double second() const;
 };
 
 struct CloudWithPose
@@ -32,3 +30,5 @@ struct CloudWithPose
   CloudType::Ptr cloud;
   PoseWithTime pose;
 };
+
+}  // namespace syncai_mapping

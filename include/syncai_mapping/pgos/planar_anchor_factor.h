@@ -7,6 +7,9 @@
 
 #include "syncai_mapping/pgos/planar_loop_factor.h"
 
+namespace syncai_mapping
+{
+
 /**
  * The unary twin of PlanarLoopFactor: one keyframe's world x / y and yaw held to a fixed
  * measurement, for a resumed run (PoseGraphOptimizer::loadPrior), where the other end of the
@@ -41,7 +44,7 @@ public:
     const std::function<gtsam::Vector3(const gtsam::Pose3 &)> err = [meas](const gtsam::Pose3 & p) {
       gtsam::Vector3 e;
       e.head<2>() = p.translation().head<2>() - meas.head<2>();
-      e(2) = PlanarLoopFactor::wrapAngle(PlanarLoopFactor::yawOf(p) - meas(2));
+      e(2) = wrapAngle(PlanarLoopFactor::yawOf(p) - meas(2));
       return e;
     };
     if (H) *H = gtsam::numericalDerivative11<gtsam::Vector3, gtsam::Pose3>(err, pose);
@@ -105,3 +108,5 @@ public:
 private:
   double m_z;
 };
+
+}  // namespace syncai_mapping

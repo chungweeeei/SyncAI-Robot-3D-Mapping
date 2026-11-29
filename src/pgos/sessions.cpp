@@ -7,6 +7,9 @@
 
 #include "nlohmann/json.hpp"
 
+namespace syncai_mapping
+{
+
 void writeSessions(
   const std::filesystem::path & dir, size_t total, const std::vector<size_t> & session_starts)
 {
@@ -96,3 +99,5 @@ bool readSessions(
   starts = std::move(ret);
   return true;
 }
+
+}  // namespace syncai_mapping

@@ -9,6 +9,9 @@
 #include <string>
 #include <system_error>
 
+namespace syncai_mapping
+{
+
 void writeMergedMapPcd(
   const std::filesystem::path & path, const std::vector<KeyPoseWithCloud> & key_poses)
 {
@@ -93,3 +96,5 @@ void writeKeyframes(
 
   writeSessions(dir, key_poses.size(), session_starts);
 }
+
+}  // namespace syncai_mapping

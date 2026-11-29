@@ -1,38 +1,28 @@
 #include <pcl/common/io.h>
-#include <pcl/exceptions.h>
-#include <pcl/io/pcd_io.h>
-#include <signal.h>
-#include <spawn.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <iomanip>
-#include <locale>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ament_index_cpp/get_package_prefix.hpp"
-#include "nlohmann/json.hpp"
 #include "syncai_mapping/dynamic_removal/edits.hpp"
+#include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
 #include "syncai_mapping/pgo_node.hpp"
 #include "syncai_mapping/pgos/last_pose_file.h"
 #include "syncai_mapping/pgos/map_reader.h"
 #include "syncai_mapping/pgos/map_writer.h"
-
-extern char ** environ;
 
 namespace syncai_mapping
 {
@@ -68,7 +58,7 @@ PGONode::PGONode() : Node("pgo_node")
   // net.core.rmem_max, hence the file hand-off below.
   m_map_cloud_pub =
     this->create_publisher<sensor_msgs::msg::PointCloud2>("map_cloud", rclcpp::QoS(1));
-  // ~200 B JSON notice naming the PCD in map_cloud_dir (fields: mapCloudNoticeJson). Latched so a
+  // ~200 B JSON notice naming the PCD in map_cloud_dir (MapCloudHandoff::noticeJson). Latched so a
   // (re)started backend gets the current map at once; the reader must request TRANSIENT_LOCAL
   // too. The empty-map notice replaces it, so a late joiner never learns of a deleted file.
   m_map_cloud_file_pub = this->create_publisher<std_msgs::msg::String>(
@@ -143,7 +133,7 @@ PGONode::~PGONode()
   // Nobody else removes these (the host tmpfs outlives the container).
   clearMapCloudDir();
   // Neither killed nor waited for: the clean is meant to outlive the mapping session.
-  for (const auto & child : m_map_clean_children) {
+  for (const auto & child : m_clean_launcher.children()) {
     RCLCPP_WARN(
       this->get_logger(),
       "[PGONode][map_clean] clean_map pid %d for %s continues detached; its outcome lands in %s",
@@ -151,115 +141,33 @@ PGONode::~PGONode()
   }
 }
 
-// ---- The file hand-off (see the map_cloud_file publisher) ----------------
+// ---- The file hand-off: MapCloudHandoff has the files, the publishers are here ----
 
 void PGONode::setupMapCloudDir()
 {
-  m_map_cloud_dir = m_node_config.map_cloud_dir;
-  std::error_code ec;
-  std::filesystem::create_directories(m_map_cloud_dir, ec);
-  if (ec) {
+  std::string error;
+  if (!m_handoff.setup(m_node_config.map_cloud_dir, error)) {
     // Not fatal: a preview must never take down the TF broadcast.
     RCLCPP_ERROR(
       this->get_logger(),
       "[PGONode] cannot create map_cloud_dir %s (%s); the map_cloud_file "
       "hand-off is disabled for this run",
-      m_map_cloud_dir.c_str(), ec.message().c_str());
-    m_map_cloud_dir_ok = false;
+      m_handoff.dir().c_str(), error.c_str());
     return;
   }
-  m_map_cloud_dir_ok = true;
   // Leftovers of a crash. Only our own files, never the directory.
   clearMapCloudDir();
   RCLCPP_INFO(
     this->get_logger(), "[PGONode] map_cloud merges are handed off as PCD files under %s",
-    m_map_cloud_dir.c_str());
-}
-
-bool PGONode::isMapCloudFile(const std::filesystem::directory_entry & entry)
-{
-  // error_code overload: this also runs from the destructor, where a throw is fatal.
-  std::error_code ec;
-  if (!entry.is_regular_file(ec) || ec) return false;
-  const std::string name = entry.path().filename().string();
-  if (name.rfind("map_cloud_", 0) != 0) return false;
-  const std::string ext = entry.path().extension().string();
-  return ext == ".pcd" || ext == ".tmp";
+    m_handoff.dir().c_str());
 }
 
 // Remove every file this node wrote; failures are only logged.
 void PGONode::clearMapCloudDir()
 {
-  if (!m_map_cloud_dir_ok) return;
-  std::error_code ec;
-  for (const auto & entry : std::filesystem::directory_iterator(m_map_cloud_dir, ec)) {
-    if (!isMapCloudFile(entry)) continue;
-    std::error_code rm_ec;
-    std::filesystem::remove(entry.path(), rm_ec);
-    if (rm_ec) {
-      RCLCPP_WARN(
-        this->get_logger(), "[PGONode] could not remove %s: %s", entry.path().c_str(),
-        rm_ec.message().c_str());
-    }
+  for (const std::string & failure : m_handoff.clear()) {
+    RCLCPP_WARN(this->get_logger(), "[PGONode] could not remove %s", failure.c_str());
   }
-}
-
-// Keep the newest two PCDs by seq and delete the rest and any stray .tmp. Two: the backend may be
-// acting on the notice one behind the latest. Sorted by seq, not "seq - 2", because the empty
-// notice also consumes a seq. The saved map's file is not among them: every notice of the run
-// names it, and only the end of the run (clearMapCloudDir) removes it.
-void PGONode::pruneMapCloudFiles()
-{
-  std::vector<std::pair<uint64_t, std::filesystem::path>> pcds;
-  std::error_code ec;
-  for (const auto & entry : std::filesystem::directory_iterator(m_map_cloud_dir, ec)) {
-    if (!isMapCloudFile(entry)) continue;
-    if (entry.path().extension() == ".tmp") {
-      std::error_code rm_ec;
-      std::filesystem::remove(entry.path(), rm_ec);
-      continue;
-    }
-    const std::string stem = entry.path().stem().string();  // map_cloud_<seq>
-    if (stem.rfind("map_cloud_prior_", 0) == 0) continue;
-    try {
-      pcds.emplace_back(std::stoull(stem.substr(std::string("map_cloud_").size())), entry.path());
-    } catch (const std::exception &) {
-      // Not ours after all (or hand-made); leave it alone.
-    }
-  }
-  std::sort(
-    pcds.begin(), pcds.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
-  for (size_t i = 2; i < pcds.size(); ++i) {
-    std::error_code rm_ec;
-    std::filesystem::remove(pcds[i].second, rm_ec);
-  }
-}
-
-// The notice the backend parses (field order fixed by ordered_json):
-//   seq           monotonic within this process, informational (restarts at 1)
-//   path          absolute path of the PCD, "" when the map is empty
-//   points        point count after the voxel filter, 0 when empty
-//   prior_path    a resumed run's saved map, as its own PCD; "" for a run begun empty. The same
-//                 file on every notice of the run, so a reader can skip it once read. `path`
-//                 then holds only what this run added.
-//   prior_points  its point count, 0 with no prior_path
-//   frame_id      map_frame: the points are already global
-//   stamp         the keyframe's time, as in the PointCloud2 header
-std::string PGONode::mapCloudNoticeJson(
-  uint64_t seq, const std::string & path, size_t points, const std::string & prior_path,
-  size_t prior_points, const builtin_interfaces::msg::Time & time) const
-{
-  nlohmann::ordered_json j;
-  j["seq"] = seq;
-  j["path"] = path;
-  j["points"] = points;
-  j["prior_path"] = prior_path;
-  j["prior_points"] = prior_points;
-  j["frame_id"] = m_node_config.map_frame;
-  j["stamp"]["sec"] = time.sec;
-  j["stamp"]["nanosec"] = time.nanosec;
-  // `replace`: map_cloud_dir need not be valid UTF-8, and the notice must not throw.
-  return j.dump(-1, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
 }
 
 void PGONode::publishMapCloudNotice(
@@ -267,37 +175,18 @@ void PGONode::publishMapCloudNotice(
   size_t prior_points, const builtin_interfaces::msg::Time & time)
 {
   std_msgs::msg::String msg;
-  msg.data = mapCloudNoticeJson(seq, path, points, prior_path, prior_points, time);
+  msg.data = MapCloudHandoff::noticeJson(
+    seq, path, points, prior_path, prior_points, m_node_config.map_frame, time.sec, time.nanosec);
   m_map_cloud_file_pub->publish(msg);
 }
 
-// Every failure is caught here: an exception escaping the worker thread is std::terminate.
-// savePCDFileBinary throws on an empty cloud and on a failed write (ENOSPC included), so callers
-// handle the empty case first.
+// False (logged) on any failure, never a throw: it runs on the merge worker.
 bool PGONode::writeMapCloudFile(const CloudType & cloud, const std::filesystem::path & final_path)
 {
-  const std::filesystem::path tmp_path = final_path.string() + ".tmp";
-  bool ok = false;
-  try {
-    if (pcl::io::savePCDFileBinary(tmp_path.string(), cloud) != 0) {
-      throw std::runtime_error("savePCDFileBinary returned non-zero");
-    }
-    std::filesystem::rename(tmp_path, final_path);  // throws filesystem_error
-    ok = true;
-  } catch (const pcl::IOException & e) {
-    RCLCPP_ERROR(
-      this->get_logger(), "[PGONode] map_cloud file hand-off failed writing %s: %s",
-      tmp_path.c_str(), e.what());
-  } catch (const std::filesystem::filesystem_error & e) {
-    RCLCPP_ERROR(
-      this->get_logger(), "[PGONode] map_cloud file hand-off failed on %s: %s", tmp_path.c_str(),
-      e.what());
-  } catch (const std::exception & e) {
-    RCLCPP_ERROR(this->get_logger(), "[PGONode] map_cloud file hand-off failed: %s", e.what());
-  }
-  std::error_code ec;
-  std::filesystem::remove(tmp_path, ec);
-  return ok;
+  std::string error;
+  if (MapCloudHandoff::write(cloud, final_path, error)) return true;
+  RCLCPP_ERROR(this->get_logger(), "[PGONode] map_cloud file hand-off failed%s", error.c_str());
+  return false;
 }
 
 // Write `map_cloud_<seq>.pcd` and announce it beside the saved map's file, if the run has one.
@@ -309,12 +198,11 @@ void PGONode::writeAndAnnounceMapCloud(
     publishMapCloudNotice(seq, "", 0, m_prior_cloud_path, m_prior_cloud_points, time);
     return;
   }
-  const std::filesystem::path final_path =
-    std::filesystem::path(m_map_cloud_dir) / ("map_cloud_" + std::to_string(seq) + ".pcd");
+  const std::filesystem::path final_path = m_handoff.cloudPath(seq);
   if (!writeMapCloudFile(merged, final_path)) return;
   publishMapCloudNotice(
     seq, final_path.string(), merged.size(), m_prior_cloud_path, m_prior_cloud_points, time);
-  pruneMapCloudFiles();
+  m_handoff.prune();
 }
 
 // Fed by params/mapping_params.yaml plus the launch's robot_id-dependent overrides. A missing key
@@ -359,10 +247,6 @@ void PGONode::loadParameters()
     this->declare_parameter("loop_gicp_num_threads", m_pgo_config.loop_gicp_num_threads);
   m_pgo_config.loop_gicp_num_neighbors =
     this->declare_parameter("loop_gicp_num_neighbors", m_pgo_config.loop_gicp_num_neighbors);
-  m_pgo_config.loop_planar_correction =
-    this->declare_parameter("loop_planar_correction", m_pgo_config.loop_planar_correction);
-  m_pgo_config.loop_noise_var_roll_pitch_z = this->declare_parameter(
-    "loop_noise_var_roll_pitch_z", m_pgo_config.loop_noise_var_roll_pitch_z);
   m_pgo_config.loop_noise_yaw_sigma_deg =
     this->declare_parameter("loop_noise_yaw_sigma_deg", m_pgo_config.loop_noise_yaw_sigma_deg);
   m_pgo_config.loop_noise_xy_sigma_m =
@@ -371,11 +255,9 @@ void PGONode::loadParameters()
     this->declare_parameter("keyframe_tilt_sigma_deg", m_pgo_config.keyframe_tilt_sigma_deg);
   RCLCPP_INFO(
     this->get_logger(),
-    "[PGONode] loop verification: gicp, max corr dist %.2f m, fitness gate %.3f, planar "
-    "correction %s, roll/pitch/z variance %.1e, planar xy sigma %.3f m%s, planar yaw sigma "
-    "%.2f deg%s, keyframe tilt sigma %.2f deg%s",
+    "[PGONode] loop verification: gicp, max corr dist %.2f m, fitness gate %.3f, planar loop "
+    "edge: xy sigma %.3f m%s, yaw sigma %.2f deg%s, keyframe tilt sigma %.2f deg%s",
     m_pgo_config.loop_gicp_max_corr_dist, m_pgo_config.loop_score_tresh,
-    m_pgo_config.loop_planar_correction ? "on" : "off", m_pgo_config.loop_noise_var_roll_pitch_z,
     m_pgo_config.loop_noise_xy_sigma_m,
     m_pgo_config.loop_noise_xy_sigma_m > 0.0 ? "" : " (<= 0: variance = fitness)",
     m_pgo_config.loop_noise_yaw_sigma_deg,
@@ -478,14 +360,11 @@ void PGONode::loadParameters()
   auto & ra = m_node_config.resume_aligner;
   ra.gicp_num_threads = m_pgo_config.loop_gicp_num_threads;
   ra.gicp_num_neighbors = m_pgo_config.loop_gicp_num_neighbors;
-  ra.gates.resolution = m_pgo_config.loop_submap_resolution;
-  ra.gates.max_corr_dist = m_pgo_config.loop_gicp_max_corr_dist;
-  ra.gates.inlier_dist = m_pgo_config.loop_inlier_dist;
-  ra.gates.min_overlap_ratio = m_pgo_config.loop_min_overlap_ratio;
-  ra.gates.score_tresh = m_pgo_config.loop_score_tresh;
-  ra.gates.min_xy_info_ratio = m_pgo_config.loop_min_xy_info_ratio;
+  // The loops' gates, with the alignment's own inlier ratio (SessionAlignerConfig's default).
+  const double resume_min_inlier_ratio = ra.gates.min_inlier_ratio;
+  ra.gates = m_pgo_config.loopGates();
   ra.gates.min_inlier_ratio =
-    this->declare_parameter("resume_min_inlier_ratio", ra.gates.min_inlier_ratio);
+    this->declare_parameter("resume_min_inlier_ratio", resume_min_inlier_ratio);
   ra.min_source_inlier_ratio =
     this->declare_parameter("resume_min_scan_inlier_ratio", ra.min_source_inlier_ratio);
   ra.max_tilt_deg = this->declare_parameter("resume_max_tilt_deg", ra.max_tilt_deg);
@@ -515,41 +394,38 @@ void PGONode::loadParameters()
 
   // Post-save cleaning: passed on clean_map's command line and recorded in the sidecar. Ints:
   // nice, sparse_min_hits, dynamic_min_miss; bools: enabled, clip_below_floor, octomap; the rest
-  // doubles.
+  // doubles (dynamic_removal::Params' own types).
   m_node_config.map_clean_enabled =
     this->declare_parameter("map_clean_enabled", m_node_config.map_clean_enabled);
   m_node_config.map_clean_nice =
     this->declare_parameter("map_clean_nice", m_node_config.map_clean_nice);
+  // map_clean_<key> for every field of dynamic_removal::Params, each of its own type.
   auto & mc = m_node_config.map_clean;
-  mc.voxel_size = this->declare_parameter("map_clean_voxel_size", mc.voxel_size);
-  mc.max_range = this->declare_parameter("map_clean_max_range", mc.max_range);
-  mc.min_range = this->declare_parameter("map_clean_min_range", mc.min_range);
-  mc.lidar_height = this->declare_parameter("map_clean_lidar_height", mc.lidar_height);
-  mc.floor_band = this->declare_parameter("map_clean_floor_band", mc.floor_band);
-  mc.floor_band_dynamic =
-    this->declare_parameter("map_clean_floor_band_dynamic", mc.floor_band_dynamic);
-  mc.dynamic_max_height =
-    this->declare_parameter("map_clean_dynamic_max_height", mc.dynamic_max_height);
-  mc.floor_radius = this->declare_parameter("map_clean_floor_radius", mc.floor_radius);
-  mc.sparse_min_hits = this->declare_parameter("map_clean_sparse_min_hits", mc.sparse_min_hits);
-  mc.dynamic_miss_ratio =
-    this->declare_parameter("map_clean_dynamic_miss_ratio", mc.dynamic_miss_ratio);
-  mc.dynamic_min_miss = this->declare_parameter("map_clean_dynamic_min_miss", mc.dynamic_min_miss);
-  mc.clip_below_floor = this->declare_parameter("map_clean_clip_below_floor", mc.clip_below_floor);
-  mc.octomap = this->declare_parameter("map_clean_octomap", mc.octomap);
-  mc.floor_fill_radius =
-    this->declare_parameter("map_clean_floor_fill_radius", mc.floor_fill_radius);
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    const std::string name = std::string("map_clean_") + f.key;
+    std::visit(
+      [&](auto member) { mc.*member = this->declare_parameter(name, mc.*member); }, f.member);
+  }
+  // The robot's body has no default (dynamic_removal::Params): a node that came up without its
+  // model's params file would clean every map around another robot's floor, and place a resume
+  // from the localizer's last pose on it, and look healthy doing both. Refused here instead, as
+  // a wrong parameter type is.
+  if (const char * key = dynamic_removal::missingBodyParam(mc)) {
+    const std::string message =
+      std::string("map_clean_") + key +
+      " is not set. It is the robot's body and has no default: load "
+      "params/models/<robot_model>.yaml (mapping.launch.py does) or set it.";
+    RCLCPP_FATAL(this->get_logger(), "[PGONode] %s", message.c_str());
+    throw std::runtime_error(message);
+  }
+  std::string clean_values;
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    clean_values += std::string(clean_values.empty() ? "" : ", ") + f.key + " " +
+                    dynamic_removal::valueText(mc, f);
+  }
   RCLCPP_INFO(
-    this->get_logger(),
-    "[PGONode] map cleaning after save: %s | voxel %.3f m, range %.1f-%.1f m, lidar height "
-    "%.3f m, floor band %.2f m (dynamic %.2f m), dynamic max height %.1f m, floor radius %.1f m, "
-    "sparse min hits "
-    "%d, dynamic miss ratio %.2f, dynamic min miss %d, clip below floor %s, octomap %s, floor "
-    "fill radius %.1f m, nice %d",
-    m_node_config.map_clean_enabled ? "on" : "off", mc.voxel_size, mc.min_range, mc.max_range,
-    mc.lidar_height, mc.floor_band, mc.floor_band_dynamic, mc.dynamic_max_height, mc.floor_radius,
-    mc.sparse_min_hits, mc.dynamic_miss_ratio, mc.dynamic_min_miss,
-    mc.clip_below_floor ? "on" : "off", mc.octomap ? "on" : "off", mc.floor_fill_radius,
+    this->get_logger(), "[PGONode] map cleaning after save: %s | %s | nice %d",
+    m_node_config.map_clean_enabled ? "on" : "off", clean_values.c_str(),
     m_node_config.map_clean_nice);
 
   // No robot_id prefix here: started bare, or the overrides came before the params file.
@@ -666,7 +542,7 @@ void PGONode::publishStatus()
 void PGONode::statusTimerCB()
 {
   publishStatus();
-  // Here because this timer shares saveMapsCB's group, the other writer of m_map_clean_children.
+  // Here because this timer shares saveMapsCB's group, the other user of m_clean_launcher.
   reapMapCleans();
 }
 
@@ -706,8 +582,8 @@ void PGONode::publishLoopMarkers(builtin_interfaces::msg::Time & time)
   edges_marker.color.b = 0.0;
   edges_marker.color.a = 1.0;
 
-  std::vector<KeyPoseWithCloud> & poses = m_pgo->keyPoses();
-  std::vector<std::pair<size_t, size_t>> & pairs = m_pgo->historyPairs();
+  const std::vector<KeyPoseWithCloud> & poses = m_pgo->keyPoses();
+  const std::vector<std::pair<size_t, size_t>> & pairs = m_pgo->historyPairs();
   for (size_t i = 0; i < pairs.size(); i++) {
     size_t i1 = pairs[i].first;
     size_t i2 = pairs[i].second;
@@ -762,13 +638,7 @@ void PGONode::timerCB()
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
   if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
-    const double res = m_node_config.map_cloud_resolution;
-    CloudType::Ptr preview(new CloudType);
-    pcl::VoxelGrid<PointType> voxel_filter;
-    voxel_filter.setLeafSize(res, res, res);
-    voxel_filter.setInputCloud(cp.cloud);
-    voxel_filter.filter(*preview);
-    m_pgo->keyPoses().back().preview_cloud = preview;
+    m_pgo->setNewestPreview(voxelized(cp.cloud, m_node_config.map_cloud_resolution));
   }
 
   m_pgo->searchForLoopPairs();
@@ -847,7 +717,7 @@ void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
 {
   // With nobody on either output (backend: file notice; rviz: PointCloud2) the merge is waste.
   const bool want_msg = m_map_cloud_pub->get_subscription_count() > 0;
-  const bool want_file = m_map_cloud_dir_ok && m_map_cloud_file_pub->get_subscription_count() > 0;
+  const bool want_file = m_handoff.ok() && m_map_cloud_file_pub->get_subscription_count() > 0;
   if (!want_msg && !want_file) return;
   if (m_pgo->keyPoses().empty()) return;
 
@@ -885,19 +755,11 @@ void PGONode::mergeAndPublishMapCloud(
 {
   // Stacked from the per-keyframe previews, already at map_cloud_resolution, and re-voxelised
   // whenever the stack passes kMergeVoxelEvery points: the merge stays the size of the place, not
-  // of the run. It used to stack every dense keyframe first, a second full copy of the run every
-  // map_cloud_pub_period, overlapping a save's. A voxel of voxels is not bit-identical to one
+  // of the run (stacking the dense keyframes first is a second full copy of the run every
+  // map_cloud_pub_period, overlapping a save's). A voxel of voxels is not bit-identical to one
   // pass over the dense clouds (the centroids shift by a fraction of a voxel); it is a preview.
   constexpr size_t kMergeVoxelEvery = 2'000'000;
   const double res = m_node_config.map_cloud_resolution;
-  pcl::VoxelGrid<PointType> voxel_filter;
-  if (res > 0) voxel_filter.setLeafSize(res, res, res);
-  auto voxelize = [&](CloudType::Ptr & cloud) {
-    CloudType::Ptr out(new CloudType);
-    voxel_filter.setInputCloud(cloud);
-    voxel_filter.filter(*out);
-    cloud = out;
-  };
 
   auto mergeKeyframes = [&](size_t begin, size_t end) {
     CloudType::Ptr merged(new CloudType);
@@ -910,11 +772,11 @@ void PGONode::mergeAndPublishMapCloud(
       *merged += world_cloud;
       since_voxel += world_cloud.size();
       if (res > 0 && since_voxel >= kMergeVoxelEvery) {
-        voxelize(merged);
+        merged = voxelized(merged, res);
         since_voxel = 0;
       }
     }
-    if (res > 0 && since_voxel > 0) voxelize(merged);
+    if (res > 0 && since_voxel > 0) merged = voxelized(merged, res);
     return merged;
   };
 
@@ -937,13 +799,10 @@ void PGONode::mergeAndPublishMapCloud(
     msg.header.stamp = time;
     m_map_cloud_pub->publish(msg);
   }
-  if (m_map_cloud_dir_ok && m_map_cloud_file_pub->get_subscription_count() > 0) {
-    // Named by the seq of the merge that wrote it, so a second resume in this process is a new
-    // path and a reader that skips a path it has read never keeps the first one's map. A failed
-    // write is tried again by the next merge.
+  if (m_handoff.ok() && m_map_cloud_file_pub->get_subscription_count() > 0) {
+    // Once per run (MapCloudHandoff::priorPath); a failed write is tried again by the next merge.
     if (m_prior_merged && !m_prior_merged->empty() && m_prior_cloud_path.empty()) {
-      const std::filesystem::path prior_path = std::filesystem::path(m_map_cloud_dir) /
-                                               ("map_cloud_prior_" + std::to_string(seq) + ".pcd");
+      const std::filesystem::path prior_path = m_handoff.priorPath(seq);
       if (writeMapCloudFile(*m_prior_merged, prior_path)) {
         m_prior_cloud_path = prior_path.string();
         m_prior_cloud_points = m_prior_merged->size();
@@ -1041,8 +900,38 @@ bool PGONode::resetLio(
   return true;
 }
 
+PGONode::RunTransition::RunTransition(PGONode & node)
+: m_node(node), m_claimed(!node.m_transitioning.exchange(true))
+{
+}
+
+PGONode::RunTransition::~RunTransition()
+{
+  if (!m_claimed) return;
+  // Only a resume raises it, and only this transition could have: lowered whatever the exit.
+  m_node.m_state.collecting.store(false);
+  if (m_paused && !m_committed) {
+    m_node.m_state.phase.store(m_previous);
+    m_node.publishStatus();
+  }
+  m_node.m_transitioning.store(false);
+}
+
+bool PGONode::RunTransition::pause(uint8_t required)
+{
+  {
+    std::lock_guard<std::mutex> pgo_lock(m_node.m_pgo_mutex);
+    m_previous = m_node.m_state.phase.load();
+    if (m_previous != required) return false;
+    m_node.m_state.phase.store(syncai_common::msg::MappingStatus::RESETTING);
+    m_paused = true;
+  }
+  m_node.publishStatus();
+  return true;
+}
+
 // Ordered so the only fallible step runs before anything is destroyed; every failure exits
-// through the guard that restores the previous phase, so there is no half-reset.
+// through the RunTransition that restores the previous phase, so there is no half-reset.
 bool PGONode::beginRun(
   bool reset_lio, uint8_t required_phase, std::string & message, double & last_odom_time,
   uint32_t & dropped, uint32_t & unloaded)
@@ -1058,43 +947,17 @@ bool PGONode::beginRun(
   // ---- Phase 1: pause. ----
   //
   // RESETTING keeps the odometry discontinuity out of the graph: no sleep or slack window needed.
-  if (m_transitioning.exchange(true)) {
+  RunTransition transition(*this);
+  if (!transition.claimed()) {
     message = "A start, resume or reset is already running";
     return false;
   }
-  // Every early return (or exception) restores the phase and clears the flag. `armed`: paused, as
-  // opposed to refused before anything changed.
-  struct ResumeGuard
-  {
-    PGONode * self;
-    uint8_t prev = MappingStatus::IDLE;
-    bool armed = false;
-    bool committed = false;
-    ~ResumeGuard()
-    {
-      if (armed && !committed) {
-        self->m_state.phase.store(prev);
-        self->publishStatus();
-      }
-      self->m_transitioning.store(false);
-    }
-  } resume_guard{this};
-
-  {
-    // saveMapsCB stores IDLE under this mutex, so a racing reset either waits behind the save
-    // or sees IDLE and is refused -- never pauses the run the save just ended.
-    std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
-    resume_guard.prev = m_state.phase.load();
-    if (resume_guard.prev != required_phase) {
-      message = is_start
-                  ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
-                  : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
-      return false;
-    }
-    m_state.phase.store(MappingStatus::RESETTING);
-    resume_guard.armed = true;
+  if (!transition.pause(required_phase)) {
+    message = is_start
+                ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
+                : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
+    return false;
   }
-  publishStatus();
 
   // ---- Phase 2: reset the front end. The only fallible step. ----
   //
@@ -1114,10 +977,10 @@ bool PGONode::beginRun(
     m_state.accept_after_time.store(
       reset_lio ? last_odom_time : (is_start ? m_state.last_seen_time.load() : 0.0));
     m_state.phase.store(MappingStatus::MAPPING);
-    resume_guard.committed = true;
+    transition.commit();
   }
 
-  // ---- Phase 4: resume (the guard clears m_transitioning). ----
+  // ---- Phase 4: resume (the transition releases m_transitioning). ----
   publishStatus();
   return true;
 }
@@ -1230,27 +1093,13 @@ void PGONode::resumeMappingCB(
     RCLCPP_ERROR(this->get_logger(), "[PGONode][%s] %s", tag, message.c_str());
   };
 
-  if (m_transitioning.exchange(true)) {
+  // Every early return (or exception) below puts the phase back to IDLE once it was paused, stops
+  // a collection in flight and releases the claim.
+  RunTransition transition(*this);
+  if (!transition.claimed()) {
     response->message = "A start, resume or reset is already running";
     return;
   }
-  // Every early return (or exception) puts the phase back to IDLE once it was paused, stops a
-  // collection in flight and clears the flag.
-  struct ResumeGuard
-  {
-    PGONode * self;
-    bool armed = false;
-    bool committed = false;
-    ~ResumeGuard()
-    {
-      self->m_state.collecting.store(false);
-      if (armed && !committed) {
-        self->m_state.phase.store(MappingStatus::IDLE);
-        self->publishStatus();
-      }
-      self->m_transitioning.store(false);
-    }
-  } resume_guard{this};
 
   // Cheap refusal before the load. Not yet the authoritative check (that one is under the mutex,
   // below), but nothing can leave IDLE meanwhile: start and reset are held off by
@@ -1277,13 +1126,8 @@ void PGONode::resumeMappingCB(
   // The live merge's input, as timerCB makes it for a new keyframe: without it every merge would
   // stack the saved map's dense clouds.
   if (m_node_config.map_cloud_resolution > 0) {
-    const double res = m_node_config.map_cloud_resolution;
-    pcl::VoxelGrid<PointType> voxel_filter;
-    voxel_filter.setLeafSize(res, res, res);
     for (KeyPoseWithCloud & kp : saved.key_poses) {
-      kp.preview_cloud.reset(new CloudType);
-      voxel_filter.setInputCloud(kp.body_cloud);
-      voxel_filter.filter(*kp.preview_cloud);
+      kp.preview_cloud = voxelized(kp.body_cloud, m_node_config.map_cloud_resolution);
     }
   }
   RCLCPP_INFO(
@@ -1291,16 +1135,10 @@ void PGONode::resumeMappingCB(
     saved.key_poses.size(), saved.session_starts.size(), prior_dir.c_str());
 
   // ---- Phase 2: pause. ----
-  {
-    std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
-    if (m_state.phase.load() != MappingStatus::IDLE) {
-      response->message = "Already mapping: save_maps to finish this run first.";
-      return;
-    }
-    m_state.phase.store(MappingStatus::RESETTING);
-    resume_guard.armed = true;
+  if (!transition.pause(MappingStatus::IDLE)) {
+    response->message = "Already mapping: save_maps to finish this run first.";
+    return;
   }
-  publishStatus();
 
   // ---- Phase 3: reset the front end. From here a failure leaves the odometry reset, which in
   // IDLE is nothing: no run was using it. ----
@@ -1448,7 +1286,7 @@ void PGONode::resumeMappingCB(
     // a scan after this returns.
     m_state.accept_after_time.store(last_pair_time);
     m_state.phase.store(MappingStatus::MAPPING);
-    resume_guard.committed = true;
+    transition.commit();
   }
   publishStatus();
 
@@ -1568,7 +1406,7 @@ void PGONode::saveMapsCB(
       }
       // A clean of the previous save here may still be running; its input is being replaced.
       stopMapCleanFor(p_dir);
-      removeMapCleanOutputs(p_dir);
+      MapCleanLauncher::removeOutputs(p_dir);
       RCLCPP_INFO(this->get_logger(), "Patches Path: %s", patches_dir.string().c_str());
     }
     RCLCPP_INFO(this->get_logger(), "SAVE MAP TO %s", map_path.string().c_str());
@@ -1612,15 +1450,8 @@ void PGONode::saveMapsCB(
 
 // ---- The post-save map cleaning ---------------------------------------------
 //
-// clean_map rewrites map.pcd without people and one-off returns (see README, "Cleaning map.pcd").
-// A child process, not a thread:
-//   - Memory: its voxel hash map (hundreds of MB) goes back to the OS at exit, and its
-//     oom_score_adj 500 makes it, not this node, the OOM victim.
-//   - Lifetime: a mode switch SIGHUPs this pane right after a save; POSIX_SPAWN_SETSID gives the
-//     clean its own session so it survives.
-//   - One entry point: the same executable is the by-hand re-clean.
-// posix_spawn, not fork(): a fork()ed multithreaded process may only call async-signal-safe
-// functions before exec.
+// clean_map rewrites map.pcd without people and one-off returns (see README, "Cleaning map.pcd"),
+// as a child process of its own session: MapCleanLauncher has why and how.
 std::string PGONode::startMapClean(
   const std::filesystem::path & map_dir, bool have_patches, bool octomap)
 {
@@ -1663,74 +1494,23 @@ std::string PGONode::startMapClean(
     return failMapClean(map_dir, started_at, "clean_map executable not found");
   }
 
-  auto num = [](double v) {
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << std::setprecision(12) << v;
-    return os.str();
-  };
-  std::vector<std::string> args = {
-    exe,
-    map_dir.string(),
-    "--voxel-size",
-    num(oc.voxel_size),
-    "--max-range",
-    num(oc.max_range),
-    "--min-range",
-    num(oc.min_range),
-    "--lidar-height",
-    num(oc.lidar_height),
-    "--floor-band",
-    num(oc.floor_band),
-    "--floor-band-dynamic",
-    num(oc.floor_band_dynamic),
-    "--dynamic-max-height",
-    num(oc.dynamic_max_height),
-    "--floor-radius",
-    num(oc.floor_radius),
-    "--sparse-min-hits",
-    std::to_string(oc.sparse_min_hits),
-    "--dynamic-miss-ratio",
-    num(oc.dynamic_miss_ratio),
-    "--dynamic-min-miss",
-    std::to_string(oc.dynamic_min_miss),
-    "--clip-below-floor",
-    oc.clip_below_floor ? "1" : "0",
-    "--octomap",
-    oc.octomap ? "1" : "0",
-    "--floor-fill-radius",
-    num(oc.floor_fill_radius),
-    "--nice",
-    std::to_string(m_node_config.map_clean_nice),
-    "--started-at",
-    started_at};
-  std::vector<char *> argv;
-  for (auto & a : args) argv.push_back(a.data());
-  argv.push_back(nullptr);
-
-  // SETSIGDEF also resets signals IGNORED here (exec keeps those); SETSIGMASK clears this
-  // thread's blocked set.
-  posix_spawnattr_t attr;
-  posix_spawnattr_init(&attr);
-  sigset_t defaults, none;
-  sigemptyset(&defaults);
-  for (const int sig : {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGPIPE, SIGCHLD}) {
-    sigaddset(&defaults, sig);
+  // Every parameter, by the option clean_map reads it back with (param_text.hpp): the spawned
+  // clean never falls back to the sidecar or to a default of its own.
+  std::vector<std::string> args = {exe, map_dir.string()};
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    args.push_back(dynamic_removal::optionOf(f.key));
+    args.push_back(dynamic_removal::valueText(oc, f));
   }
-  sigemptyset(&none);
-  posix_spawnattr_setsigdefault(&attr, &defaults);
-  posix_spawnattr_setsigmask(&attr, &none);
-  posix_spawnattr_setflags(
-    &attr, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+  args.insert(
+    args.end(),
+    {"--nice", std::to_string(m_node_config.map_clean_nice), "--started-at", started_at});
   pid_t pid = 0;
   // stdout / stderr inherited: progress lands in this pane's log while the pane lives.
-  const int rc = posix_spawn(&pid, exe.c_str(), nullptr, &attr, argv.data(), environ);
-  posix_spawnattr_destroy(&attr);
+  const int rc = m_clean_launcher.spawn(args, map_dir, pid);
   if (rc != 0) {
     return failMapClean(
       map_dir, started_at, std::string("cannot start clean_map: ") + std::strerror(rc));
   }
-  m_map_clean_children.push_back({pid, map_dir, std::chrono::steady_clock::now()});
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode][map_clean] clean_map pid %d started for %s (voxel %.3f m, nice %d); outcome in %s",
@@ -1758,81 +1538,49 @@ std::string PGONode::failMapClean(
 
 void PGONode::reapMapCleans()
 {
-  for (auto it = m_map_clean_children.begin(); it != m_map_clean_children.end();) {
-    int st = 0;
-    const pid_t r = waitpid(it->pid, &st, WNOHANG);
-    if (r == 0) {
-      ++it;
-      continue;
+  using Kind = MapCleanLauncher::Outcome::Kind;
+  const char * sidecar = dynamic_removal::recipe::kSidecarFile;
+  for (const MapCleanLauncher::Outcome & o : m_clean_launcher.reap()) {
+    const int pid = o.child.pid;
+    const char * dir = o.child.dir.c_str();
+    switch (o.kind) {
+      case Kind::kLost:
+        // ECHILD: something set SIGCHLD to SIG_IGN here. The sidecar still has the outcome.
+        RCLCPP_WARN(
+          this->get_logger(),
+          "[PGONode][map_clean] cannot wait for clean_map pid %d (%s); see %s in %s", pid,
+          std::strerror(o.code), sidecar, dir);
+        break;
+      case Kind::kFinished:
+        RCLCPP_INFO(
+          this->get_logger(), "[PGONode][map_clean] clean_map pid %d finished %s in %.0f s", pid,
+          dir, o.seconds);
+        break;
+      case Kind::kExited:
+        RCLCPP_ERROR(
+          this->get_logger(),
+          "[PGONode][map_clean] clean_map pid %d exited %d after %.0f s; %s in %s has the reason",
+          pid, o.code, o.seconds, sidecar, dir);
+        break;
+      case Kind::kSignalled:
+        RCLCPP_ERROR(
+          this->get_logger(),
+          "[PGONode][map_clean] clean_map pid %d killed by signal %d after %.0f s (OOM?); %s in "
+          "%s is left at converting",
+          pid, o.code, o.seconds, sidecar, dir);
+        break;
     }
-    const double secs =
-      std::chrono::duration<double>(std::chrono::steady_clock::now() - it->started).count();
-    if (r < 0) {
-      // ECHILD: something set SIGCHLD to SIG_IGN here. The sidecar still has the outcome.
-      RCLCPP_WARN(
-        this->get_logger(),
-        "[PGONode][map_clean] cannot wait for clean_map pid %d (%s); see %s in %s", it->pid,
-        std::strerror(errno), dynamic_removal::recipe::kSidecarFile, it->dir.c_str());
-    } else if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-      RCLCPP_INFO(
-        this->get_logger(), "[PGONode][map_clean] clean_map pid %d finished %s in %.0f s", it->pid,
-        it->dir.c_str(), secs);
-    } else if (WIFEXITED(st)) {
-      RCLCPP_ERROR(
-        this->get_logger(),
-        "[PGONode][map_clean] clean_map pid %d exited %d after %.0f s; %s in %s has the reason",
-        it->pid, WEXITSTATUS(st), secs, dynamic_removal::recipe::kSidecarFile, it->dir.c_str());
-    } else {
-      RCLCPP_ERROR(
-        this->get_logger(),
-        "[PGONode][map_clean] clean_map pid %d killed by signal %d after %.0f s (OOM?); %s in "
-        "%s is left at converting",
-        it->pid, WIFSIGNALED(st) ? WTERMSIG(st) : 0, secs, dynamic_removal::recipe::kSidecarFile,
-        it->dir.c_str());
-    }
-    it = m_map_clean_children.erase(it);
   }
 }
 
 void PGONode::stopMapCleanFor(const std::filesystem::path & map_dir)
 {
-  std::error_code ec;
-  const auto target = std::filesystem::weakly_canonical(map_dir, ec);
-  for (const auto & child : m_map_clean_children) {
-    std::error_code cec;
-    if (std::filesystem::weakly_canonical(child.dir, cec) != target) continue;
-    // Not yet reaped, so the pid cannot have been recycled.
-    if (kill(child.pid, SIGTERM) == 0) {
-      RCLCPP_WARN(
-        this->get_logger(),
-        "[PGONode][map_clean] a new save into %s: stopping clean_map pid %d, which was "
-        "cleaning the previous one",
-        map_dir.c_str(), child.pid);
-    }
-  }
-}
-
-void PGONode::removeMapCleanOutputs(const std::filesystem::path & map_dir)
-{
-  std::error_code ec;
-  std::filesystem::remove(map_dir / dynamic_removal::recipe::kSidecarFile, ec);
-  // A killed clean's half-written map.pcd (map.pcd itself is rewritten by the save, through its
-  // own map.pcd.save.tmp).
-  std::filesystem::remove(map_dir / (std::string(dynamic_removal::kMapFile) + ".tmp"), ec);
-  // An old octomap.bt would describe the previous run, and so would the copy
-  // apply_octomap_edits set aside before patching it. octomap_edits.json
-  // stays, like keepout.json: hand-marked, and the operator's to redraw.
-  std::filesystem::remove(map_dir / dynamic_removal::kOctomapFile, ec);
-  std::filesystem::remove(map_dir / (std::string(dynamic_removal::kOctomapFile) + ".tmp"), ec);
-  std::filesystem::remove(map_dir / dynamic_removal::edits::kRawOctomapFile, ec);
-  // The sidecar's per-process `map_clean.recipe.json.<pid>.tmp`.
-  const std::string prefix = std::string(dynamic_removal::recipe::kSidecarFile) + ".";
-  for (const auto & entry : std::filesystem::directory_iterator(map_dir, ec)) {
-    const std::string name = entry.path().filename().string();
-    if (name.rfind(prefix, 0) == 0 && entry.path().extension() == ".tmp") {
-      std::error_code rm_ec;
-      std::filesystem::remove(entry.path(), rm_ec);
-    }
+  for (const pid_t pid : m_clean_launcher.stopFor(map_dir)) {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "[PGONode][map_clean] a new save into %s: stopping clean_map pid %d, which was "
+      "cleaning the previous one",
+      map_dir.c_str(), pid);
   }
 }
 

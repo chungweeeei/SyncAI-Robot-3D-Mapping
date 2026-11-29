@@ -12,6 +12,8 @@
 #include "syncai_mapping/pgos/session_aligner.h"
 #include "synthetic_hall.h"
 
+using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
+
 namespace
 {
 using namespace synthetic_hall;
