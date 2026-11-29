@@ -113,27 +113,18 @@ std::string ok(
   j["finished_at"] = finished_at;
   j["params"] = paramsJson(params);
   Json & mj = j["measurements"];
-  mj["keyframes"] = m.keyframes;
-  mj["skipped_patches"] = m.skipped_patches;
-  mj["points"] = m.points;
-  mj["clipped_rays"] = m.clipped_rays;
-  mj["sessions"] = m.sessions;
-  if (!m.sessions_warning.empty()) mj["sessions_warning"] = m.sessions_warning;
-  mj["dynamic_voxels"] = m.dynamic_voxels;
-  mj["session_kept_voxels"] = m.session_kept_voxels;
-  mj["track_cleared_voxels"] = m.track_cleared_voxels;
-  mj["sparse_voxels"] = m.sparse_voxels;
-  mj["map_points_removed"] = m.map_points_removed;
-  mj["map_points_kept"] = m.map_points_kept;
-  mj["octomap_written"] = m.octomap_written;
-  mj["octomap_leaves"] = m.octomap_leaves;
-  mj["octomap_occupied_leaves"] = m.octomap_occupied_leaves;
-  mj["octomap_free_leaves"] = m.octomap_free_leaves;
-  mj["octomap_unknown_voxels"] = m.octomap_unknown_voxels;
-  mj["octomap_floor_restored"] = m.octomap_floor_restored;
-  mj["octomap_floor_filled"] = m.octomap_floor_filled;
-  if (!m.octomap_error.empty()) mj["octomap_error"] = m.octomap_error;
-  mj["elapsed_s"] = m.elapsed_s;
+  for (const MeasurementField & f : kMeasurementFields) {
+    std::visit(
+      [&](auto member) {
+        using T = std::decay_t<decltype(m.*member)>;
+        if constexpr (std::is_same_v<T, std::string>) {
+          if (!(m.*member).empty()) mj[f.key] = m.*member;
+        } else {
+          mj[f.key] = m.*member;
+        }
+      },
+      f.member);
+  }
   return dump(j);
 }
 

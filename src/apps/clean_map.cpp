@@ -37,6 +37,7 @@
 #include <utility>
 #include <vector>
 
+#include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
 #include "syncai_mapping/dynamic_removal/remover.hpp"
 
@@ -54,33 +55,31 @@ void onStopSignal(int sig)
   g_stop_signal = sig;
 }
 
+// One "[--option value]" per field of Params (the value: its default, or what
+// kind of thing the robot's body takes), then what is the run's own.
 void usage()
 {
-  std::cerr << "usage: clean_map <map_dir> [--voxel-size 0.1] [--max-range 20] "
-               "[--min-range <m>]\n"
-               "         [--lidar-height <m>] [--floor-band 0.25] [--floor-band-dynamic 0.1] "
-               "[--dynamic-max-height 2.0] "
-               "[--floor-radius 10]\n"
-               "         [--sparse-min-hits 2] [--dynamic-miss-ratio 2.0] [--dynamic-min-miss 3]\n"
-               "         [--track-clear-radius 0.2] [--track-clear-height <m>]\n"
-               "         [--clip-below-floor 1] [--octomap 0] [--floor-fill-radius 3]\n"
-               "         [--nice 0] [--lock /dev/shm/syncai_pgo/clean_map.lock|none] "
-               "[--started-at <ISO-8601 UTC>]\n"
-               "Every value not given is the one <map_dir>/map_clean.recipe.json records, "
-               "else the one shown.\n"
-               "--min-range, --lidar-height and --track-clear-height are the robot's body and "
-               "have no default.\n";
-}
-
-bool parseDouble(const std::string & s, double & out)
-{
-  try {
-    size_t used = 0;
-    out = std::stod(s, &used);
-    return used == s.size();
-  } catch (const std::exception &) {
-    return false;
+  const dr::Params defaults;
+  std::string line = "usage: clean_map <map_dir>";
+  auto add = [&](const std::string & option, const std::string & value) {
+    const std::string token = " [" + option + " " + value + "]";
+    if (line.size() + token.size() > 96) {
+      std::cerr << line << "\n";
+      line = "        ";
+    }
+    line += token;
+  };
+  for (const dr::ParamField & f : dr::kParamFields) {
+    const std::string value = dr::valueText(defaults, f);
+    add(dr::optionOf(f.key), value.find("nan") != std::string::npos ? "<m>" : value);
   }
+  add("--nice", "0");
+  add("--lock", "/dev/shm/syncai_pgo/clean_map.lock|none");
+  add("--started-at", "<ISO-8601 UTC>");
+  std::cerr << line << "\n"
+            << "Every value not given is the one <map_dir>/" << recipe::kSidecarFile
+            << " records, else the one shown.\n"
+               "The <m> ones are the robot's body and have no default.\n";
 }
 
 // Best effort: failing either only costs politeness.
@@ -134,65 +133,24 @@ struct RunOptions
 bool applyOption(
   const std::string & a, const std::string & v, dr::Params & params, RunOptions & run)
 {
-  double d = 0.0;
-  bool good = true;
-  if (a == "--voxel-size") {
-    good = parseDouble(v, params.voxel_size) && params.voxel_size > 0.0;
-  } else if (a == "--max-range") {
-    good = parseDouble(v, params.max_range);
-  } else if (a == "--min-range") {
-    good = parseDouble(v, params.min_range);
-  } else if (a == "--lidar-height") {
-    good = parseDouble(v, params.lidar_height);
-  } else if (a == "--floor-band") {
-    good = parseDouble(v, params.floor_band);
-  } else if (a == "--floor-band-dynamic") {
-    good = parseDouble(v, params.floor_band_dynamic);
-  } else if (a == "--dynamic-max-height") {
-    good = parseDouble(v, params.dynamic_max_height);
-  } else if (a == "--floor-radius") {
-    good = parseDouble(v, params.floor_radius);
-  } else if (a == "--sparse-min-hits") {
-    good = parseDouble(v, d) && d == static_cast<int>(d);
-    params.sparse_min_hits = static_cast<int>(d);
-  } else if (a == "--dynamic-miss-ratio") {
-    good = parseDouble(v, params.dynamic_miss_ratio) && params.dynamic_miss_ratio > 0.0;
-  } else if (a == "--dynamic-min-miss") {
-    good = parseDouble(v, d) && d == static_cast<int>(d);
-    params.dynamic_min_miss = static_cast<int>(d);
-  } else if (a == "--track-clear-radius") {
-    good = parseDouble(v, params.track_clear_radius);
-  } else if (a == "--track-clear-height") {
-    good = parseDouble(v, params.track_clear_height);
-  } else if (a == "--clip-below-floor") {
-    good = (v == "0" || v == "1");
-    params.clip_below_floor = (v == "1");
-  } else if (a == "--octomap") {
-    good = (v == "0" || v == "1");
-    params.octomap = (v == "1");
-  } else if (a == "--floor-fill-radius") {
-    good = parseDouble(v, params.floor_fill_radius);
-  } else if (a == "--nice") {
-    good = parseDouble(v, d) && d == static_cast<int>(d);
+  for (const dr::ParamField & f : dr::kParamFields) {
+    if (a != dr::optionOf(f.key)) continue;
+    // A voxel of no size and a ratio of nothing are not values either.
+    return dr::parseValue(v, f, params) && params.voxel_size > 0.0 &&
+           params.dynamic_miss_ratio > 0.0;
+  }
+  if (a == "--nice") {
+    double d = 0.0;
+    if (!dr::parseDouble(v, d) || d != static_cast<int>(d)) return false;
     run.nice_value = static_cast<int>(d);
   } else if (a == "--lock") {
     run.lock_path = v;
   } else if (a == "--started-at") {
     run.started_at = v;
   } else {
-    good = false;
+    return false;
   }
-  return good;
-}
-
-// "lidar_height" -> "--lidar-height".
-std::string optionOf(const char * key)
-{
-  std::string option = std::string("--") + key;
-  for (char & c : option) {
-    if (c == '_') c = '-';
-  }
-  return option;
+  return true;
 }
 
 }  // namespace
@@ -252,7 +210,7 @@ int main(int argc, char ** argv)
   const bool from_sidecar = recipe::readParams(dir, params, no_sidecar);
   for (const auto & [a, v] : options) applyOption(a, v, params, run);
   if (const char * key = dr::missingBodyParam(params)) {
-    std::cerr << "[clean_map] " << optionOf(key) << " is not set"
+    std::cerr << "[clean_map] " << dr::optionOf(key) << " is not set"
               << (from_sidecar ? std::string(", and ") + recipe::kSidecarFile + " records none"
                                : " (" + no_sidecar + " to take it from)")
               << ". It is the robot's body and has no default: give --min-range, --lidar-height "
@@ -358,20 +316,7 @@ int main(int argc, char ** argv)
         std::cerr << "[clean_map] map.pcd written but " << e.what() << "\n";
         rc = 3;
       }
-      std::cout << "[clean_map] DONE keyframes=" << m.keyframes << " skipped=" << m.skipped_patches
-                << " points=" << m.points << " sessions=" << m.sessions
-                << " dynamic_voxels=" << m.dynamic_voxels
-                << " session_kept_voxels=" << m.session_kept_voxels
-                << " track_cleared_voxels=" << m.track_cleared_voxels
-                << " sparse_voxels=" << m.sparse_voxels
-                << " map_points_removed=" << m.map_points_removed
-                << " map_points_kept=" << m.map_points_kept << " clipped_rays=" << m.clipped_rays
-                << " octomap_leaves=" << m.octomap_leaves
-                << " (occupied=" << m.octomap_occupied_leaves << " free=" << m.octomap_free_leaves
-                << ") octomap_unknown_voxels=" << m.octomap_unknown_voxels
-                << " octomap_floor_restored=" << m.octomap_floor_restored
-                << " octomap_floor_filled=" << m.octomap_floor_filled << " in " << m.elapsed_s
-                << " s" << std::endl;
+      std::cout << "[clean_map] DONE" << dr::measurementsText(m) << std::endl;
       if (!m.sessions_warning.empty()) {
         std::cerr << "[clean_map] " << m.sessions_warning << std::endl;
       }

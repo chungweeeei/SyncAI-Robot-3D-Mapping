@@ -14,18 +14,17 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
-#include <iomanip>
-#include <locale>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "ament_index_cpp/get_package_prefix.hpp"
 #include "nlohmann/json.hpp"
 #include "syncai_mapping/dynamic_removal/edits.hpp"
+#include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
 #include "syncai_mapping/pgo_node.hpp"
 #include "syncai_mapping/pgos/last_pose_file.h"
@@ -509,34 +508,18 @@ void PGONode::loadParameters()
 
   // Post-save cleaning: passed on clean_map's command line and recorded in the sidecar. Ints:
   // nice, sparse_min_hits, dynamic_min_miss; bools: enabled, clip_below_floor, octomap; the rest
-  // doubles.
+  // doubles (dynamic_removal::Params' own types).
   m_node_config.map_clean_enabled =
     this->declare_parameter("map_clean_enabled", m_node_config.map_clean_enabled);
   m_node_config.map_clean_nice =
     this->declare_parameter("map_clean_nice", m_node_config.map_clean_nice);
+  // map_clean_<key> for every field of dynamic_removal::Params, each of its own type.
   auto & mc = m_node_config.map_clean;
-  mc.voxel_size = this->declare_parameter("map_clean_voxel_size", mc.voxel_size);
-  mc.max_range = this->declare_parameter("map_clean_max_range", mc.max_range);
-  mc.min_range = this->declare_parameter("map_clean_min_range", mc.min_range);
-  mc.lidar_height = this->declare_parameter("map_clean_lidar_height", mc.lidar_height);
-  mc.floor_band = this->declare_parameter("map_clean_floor_band", mc.floor_band);
-  mc.floor_band_dynamic =
-    this->declare_parameter("map_clean_floor_band_dynamic", mc.floor_band_dynamic);
-  mc.dynamic_max_height =
-    this->declare_parameter("map_clean_dynamic_max_height", mc.dynamic_max_height);
-  mc.floor_radius = this->declare_parameter("map_clean_floor_radius", mc.floor_radius);
-  mc.sparse_min_hits = this->declare_parameter("map_clean_sparse_min_hits", mc.sparse_min_hits);
-  mc.dynamic_miss_ratio =
-    this->declare_parameter("map_clean_dynamic_miss_ratio", mc.dynamic_miss_ratio);
-  mc.dynamic_min_miss = this->declare_parameter("map_clean_dynamic_min_miss", mc.dynamic_min_miss);
-  mc.track_clear_radius =
-    this->declare_parameter("map_clean_track_clear_radius", mc.track_clear_radius);
-  mc.track_clear_height =
-    this->declare_parameter("map_clean_track_clear_height", mc.track_clear_height);
-  mc.clip_below_floor = this->declare_parameter("map_clean_clip_below_floor", mc.clip_below_floor);
-  mc.octomap = this->declare_parameter("map_clean_octomap", mc.octomap);
-  mc.floor_fill_radius =
-    this->declare_parameter("map_clean_floor_fill_radius", mc.floor_fill_radius);
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    const std::string name = std::string("map_clean_") + f.key;
+    std::visit(
+      [&](auto member) { mc.*member = this->declare_parameter(name, mc.*member); }, f.member);
+  }
   // The robot's body has no default (dynamic_removal::Params): a node that came up without its
   // model's params file would clean every map around another robot's floor, and place a resume
   // from the localizer's last pose on it, and look healthy doing both. Refused here instead, as
@@ -549,18 +532,15 @@ void PGONode::loadParameters()
     RCLCPP_FATAL(this->get_logger(), "[PGONode] %s", message.c_str());
     throw std::runtime_error(message);
   }
+  std::string clean_values;
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    clean_values += std::string(clean_values.empty() ? "" : ", ") + f.key + " " +
+                    dynamic_removal::valueText(mc, f);
+  }
   RCLCPP_INFO(
-    this->get_logger(),
-    "[PGONode] map cleaning after save: %s | voxel %.3f m, range %.1f-%.1f m, lidar height "
-    "%.3f m, floor band %.2f m (dynamic %.2f m), dynamic max height %.1f m, floor radius %.1f m, "
-    "sparse min hits "
-    "%d, dynamic miss ratio %.2f, dynamic min miss %d, track clear %.2f m up to %.2f m, clip below "
-    "floor %s, octomap %s, floor fill radius %.1f m, nice %d",
-    m_node_config.map_clean_enabled ? "on" : "off", mc.voxel_size, mc.min_range, mc.max_range,
-    mc.lidar_height, mc.floor_band, mc.floor_band_dynamic, mc.dynamic_max_height, mc.floor_radius,
-    mc.sparse_min_hits, mc.dynamic_miss_ratio, mc.dynamic_min_miss, mc.track_clear_radius,
-    mc.track_clear_height, mc.clip_below_floor ? "on" : "off", mc.octomap ? "on" : "off",
-    mc.floor_fill_radius, m_node_config.map_clean_nice);
+    this->get_logger(), "[PGONode] map cleaning after save: %s | %s | nice %d",
+    m_node_config.map_clean_enabled ? "on" : "off", clean_values.c_str(),
+    m_node_config.map_clean_nice);
 
   // No robot_id prefix here: started bare, or the overrides came before the params file.
   RCLCPP_INFO(
@@ -1673,51 +1653,16 @@ std::string PGONode::startMapClean(
     return failMapClean(map_dir, started_at, "clean_map executable not found");
   }
 
-  auto num = [](double v) {
-    std::ostringstream os;
-    os.imbue(std::locale::classic());
-    os << std::setprecision(12) << v;
-    return os.str();
-  };
-  std::vector<std::string> args = {
-    exe,
-    map_dir.string(),
-    "--voxel-size",
-    num(oc.voxel_size),
-    "--max-range",
-    num(oc.max_range),
-    "--min-range",
-    num(oc.min_range),
-    "--lidar-height",
-    num(oc.lidar_height),
-    "--floor-band",
-    num(oc.floor_band),
-    "--floor-band-dynamic",
-    num(oc.floor_band_dynamic),
-    "--dynamic-max-height",
-    num(oc.dynamic_max_height),
-    "--floor-radius",
-    num(oc.floor_radius),
-    "--sparse-min-hits",
-    std::to_string(oc.sparse_min_hits),
-    "--dynamic-miss-ratio",
-    num(oc.dynamic_miss_ratio),
-    "--dynamic-min-miss",
-    std::to_string(oc.dynamic_min_miss),
-    "--track-clear-radius",
-    num(oc.track_clear_radius),
-    "--track-clear-height",
-    num(oc.track_clear_height),
-    "--clip-below-floor",
-    oc.clip_below_floor ? "1" : "0",
-    "--octomap",
-    oc.octomap ? "1" : "0",
-    "--floor-fill-radius",
-    num(oc.floor_fill_radius),
-    "--nice",
-    std::to_string(m_node_config.map_clean_nice),
-    "--started-at",
-    started_at};
+  // Every parameter, by the option clean_map reads it back with (param_text.hpp): the spawned
+  // clean never falls back to the sidecar or to a default of its own.
+  std::vector<std::string> args = {exe, map_dir.string()};
+  for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
+    args.push_back(dynamic_removal::optionOf(f.key));
+    args.push_back(dynamic_removal::valueText(oc, f));
+  }
+  args.insert(
+    args.end(),
+    {"--nice", std::to_string(m_node_config.map_clean_nice), "--started-at", started_at});
   std::vector<char *> argv;
   for (auto & a : args) argv.push_back(a.data());
   argv.push_back(nullptr);

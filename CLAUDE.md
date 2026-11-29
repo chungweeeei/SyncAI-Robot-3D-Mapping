@@ -24,6 +24,14 @@ there. Three executables:
   are `map.pcd`, `octomap.bt` and `map_clean.recipe.json`; the 2D map is made from `map.pcd`
   downstream, so the tree must never fail the clean (out of memory drops it, `map.pcd` still
   goes).
+  **A cleaning parameter is one field of `dynamic_removal::Params` and one row of `kParamFields`**
+  (`dynamic_removal/remover.hpp`): the ROS parameter `map_clean_<key>`, the `--<key>` option, the
+  command line `pgo_node` spawns the clean with and the sidecar's `params` all come from that
+  table (`param_text.hpp`, `recipe.cpp`). Add the row, then the value in
+  `params/mapping_params.yaml` and the README's table; `Measurements` has the same in
+  `kMeasurementFields`. The robot's body (`min_range`, `lidar_height`, `track_clear_height`) has
+  no default anywhere: a model's `params/models/<robot_model>.yaml` sets it, and a hand run
+  takes it from the map's own sidecar.
 - `apply_octomap_edits` (`dynamic_removal/edits.*`): run by hand after the console's ground
   editor saved `octomap_edits.json` (absolute OcTree keys of the voxels an operator marked as
   floor, one per column). Sets each occupied and the `body_clearance` above it observed-free,

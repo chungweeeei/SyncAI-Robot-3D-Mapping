@@ -149,9 +149,12 @@ struct Params
   double floor_fill_radius = 3.0;
 };
 
-// Every field of Params by the key it has in the sidecar's "params", in the
-// order that document lists them. The one list of them: what writes and reads
-// the sidecar goes through it, so a field added to Params and here is in both.
+// Every field of Params by its key, in the order the sidecar's "params" lists
+// them. The one list of them: the sidecar's writer and reader, clean_map's
+// options (--<key>, dashes for underscores), pgo_node's ROS parameters
+// (map_clean_<key>) and the command line it spawns clean_map with all go
+// through it (recipe.cpp, param_text.hpp), so a field added to Params and
+// here is in every one of them.
 struct ParamField
 {
   const char * key;
@@ -219,6 +222,41 @@ struct Measurements
   std::string octomap_error;          // why a requested tree was not written; "" otherwise
   double elapsed_s = 0.0;
 };
+
+// Every field of Measurements by its key in the sidecar's "measurements", in
+// that document's order: what recipe::ok() writes and clean_map's DONE line
+// prints. The two sentences are written only when there is one.
+struct MeasurementField
+{
+  const char * key;
+  std::variant<
+    size_t Measurements::*, bool Measurements::*, double Measurements::*,
+    std::string Measurements::*>
+    member;
+};
+inline const std::array<MeasurementField, 21> kMeasurementFields = {{
+  {"keyframes", &Measurements::keyframes},
+  {"skipped_patches", &Measurements::skipped_patches},
+  {"points", &Measurements::points},
+  {"clipped_rays", &Measurements::clipped_rays},
+  {"sessions", &Measurements::sessions},
+  {"sessions_warning", &Measurements::sessions_warning},
+  {"dynamic_voxels", &Measurements::dynamic_voxels},
+  {"session_kept_voxels", &Measurements::session_kept_voxels},
+  {"track_cleared_voxels", &Measurements::track_cleared_voxels},
+  {"sparse_voxels", &Measurements::sparse_voxels},
+  {"map_points_removed", &Measurements::map_points_removed},
+  {"map_points_kept", &Measurements::map_points_kept},
+  {"octomap_written", &Measurements::octomap_written},
+  {"octomap_leaves", &Measurements::octomap_leaves},
+  {"octomap_occupied_leaves", &Measurements::octomap_occupied_leaves},
+  {"octomap_free_leaves", &Measurements::octomap_free_leaves},
+  {"octomap_unknown_voxels", &Measurements::octomap_unknown_voxels},
+  {"octomap_floor_restored", &Measurements::octomap_floor_restored},
+  {"octomap_floor_filled", &Measurements::octomap_floor_filled},
+  {"octomap_error", &Measurements::octomap_error},
+  {"elapsed_s", &Measurements::elapsed_s},
+}};
 
 // (stage, keyframes done in it, keyframes in poses.txt) -> keep going? Stages
 // "hits", "misses", "map", called per keyframe; false stops the clean with
