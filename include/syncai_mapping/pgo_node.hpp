@@ -295,15 +295,15 @@ private:
   rclcpp::TimerBase::SharedPtr m_status_timer;
   std::atomic<uint32_t> m_key_pose_count{0};
   std::atomic<uint32_t> m_loop_count{0};
-  // m_transitioning rejects a concurrent start/reset rather than queueing it, which would read a
-  // boundary the first had invalidated. Belt and braces: the handlers already share a
-  // MutuallyExclusive group.
   rclcpp::CallbackGroup::SharedPtr m_srv_cb_group;
   rclcpp::CallbackGroup::SharedPtr m_cli_cb_group;
   rclcpp::Service<syncai_common::srv::StartMapping>::SharedPtr m_start_srv;
   rclcpp::Service<syncai_common::srv::ResumeMapping>::SharedPtr m_resume_srv;
   rclcpp::Service<syncai_common::srv::ResetMapping>::SharedPtr m_reset_srv;
   rclcpp::Client<syncai_common::srv::ResetLIO>::SharedPtr m_lio_reset_cli;
+  // Rejects a concurrent start / resume / reset rather than queueing it, which would read a
+  // boundary the first had invalidated. Belt and braces: the handlers already share a
+  // MutuallyExclusive group.
   std::atomic<bool> m_transitioning{false};
   // The directory a resumed run's saved map was read from, empty for a run begun empty. A save
   // into it is refused: save_maps empties patches/ before it writes, and those patches are the

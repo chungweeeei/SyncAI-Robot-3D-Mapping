@@ -12,7 +12,7 @@ It has two executables:
   the mapping session; in navigation `syncai_localizer` owns the same TF.
 - **`clean_map`**: a detached job `pgo_node` starts after each save. It rewrites the saved
   `map.pcd` without people and one-off returns, and, when the save asks for it (`octomap`, else
-  `map_clean_octomap`, off by default), writes `octomap.bt`, the occupancy tree `octomap_planner` plans 3D global paths on.
+  `map_clean_octomap`, off by default), writes `octomap.bt`, the occupancy tree `syncai_global_planner`'s `Octo3D` plans 3D global paths on.
 
 ```
    syncai_pointlio            /<id>/pointlio/{body_cloud_dense, lio_odom}
@@ -250,7 +250,8 @@ ros2 run syncai_mapping clean_map map/<name> --lock none --dynamic-min-miss 0   
 ros2 run syncai_mapping clean_map map/<name> --octomap 1                        # also octomap.bt
 #   --voxel-size 0.1 --max-range 20 --min-range 0.5 --lidar-height 0.481 --floor-band 0.25 --floor-band-dynamic 0.1
 #   --dynamic-max-height 2.0 --floor-radius 10 --sparse-min-hits 2 --dynamic-miss-ratio 2.0
-#   --dynamic-min-miss 3 --clip-below-floor 1 --octomap 0 --floor-fill-radius 3 --nice 0
+#   --dynamic-min-miss 3 --track-clear-radius 0.2 --track-clear-height 0.6 --clip-below-floor 1
+#   --octomap 0 --floor-fill-radius 3 --nice 0 --lock /dev/shm/syncai_pgo/clean_map.lock|none
 #   --started-at <ISO-8601>
 # exit 0 ok · 1 usage · 2 no poses.txt / readable patch · 3 failed · 4 interrupted
 cat map/<name>/map_clean.recipe.json

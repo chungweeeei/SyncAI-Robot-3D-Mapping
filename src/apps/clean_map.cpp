@@ -295,6 +295,7 @@ int main(int argc, char ** argv)
                 << " points=" << m.points << " sessions=" << m.sessions
                 << " dynamic_voxels=" << m.dynamic_voxels
                 << " session_kept_voxels=" << m.session_kept_voxels
+                << " track_cleared_voxels=" << m.track_cleared_voxels
                 << " sparse_voxels=" << m.sparse_voxels
                 << " map_points_removed=" << m.map_points_removed
                 << " map_points_kept=" << m.map_points_kept << " clipped_rays=" << m.clipped_rays

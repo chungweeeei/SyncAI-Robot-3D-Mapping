@@ -111,7 +111,8 @@ bool PoseGraphOptimizer::isKeyPose(const PoseWithTime & pose)
 
   double delta_trans = (pose.t - last_item.t_local).norm();
   double delta_deg =
-    Eigen::Quaterniond(pose.r).angularDistance(Eigen::Quaterniond(last_item.r_local)) * 57.324;
+    Eigen::Quaterniond(pose.r).angularDistance(Eigen::Quaterniond(last_item.r_local)) * 180.0 /
+    M_PI;
 
   if (delta_trans > m_config.keyframe_delta_m || delta_deg > m_config.keyframe_delta_deg)
     return true;

@@ -553,8 +553,8 @@ void PGONode::loadParameters()
     m_node_config.map_clean_enabled ? "on" : "off", mc.voxel_size, mc.min_range, mc.max_range,
     mc.lidar_height, mc.floor_band, mc.floor_band_dynamic, mc.dynamic_max_height, mc.floor_radius,
     mc.sparse_min_hits, mc.dynamic_miss_ratio, mc.dynamic_min_miss, mc.track_clear_radius,
-    mc.track_clear_height, mc.clip_below_floor ? "on" : "off", mc.octomap ? "on" : "off", mc.floor_fill_radius,
-    m_node_config.map_clean_nice);
+    mc.track_clear_height, mc.clip_below_floor ? "on" : "off", mc.octomap ? "on" : "off",
+    mc.floor_fill_radius, m_node_config.map_clean_nice);
 
   // No robot_id prefix here: started bare, or the overrides came before the params file.
   RCLCPP_INFO(

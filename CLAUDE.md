@@ -1,10 +1,8 @@
 # CLAUDE.md
 
-The ROS 2 package `syncai_mapping` (C++17, `rclcpp`), the SyncAI mapping back end, moved here from
-`~/Projects/SyncAI-Robot-Workspace-dynamic-removal/src/syncai_mapping` (branch
-`feat/mapping-dynamic-removal`, commit `21d338f`), where the offline `hba_node` is already gone:
-only the pose graph and its post-save map cleaning live here. C++ rather than rclrs because GTSAM
-and PCL are far more mature there. Three executables:
+The ROS 2 package `syncai_mapping` (C++17, `rclcpp`), the SyncAI mapping back end: the pose graph
+and its post-save map cleaning. C++ rather than rclrs because GTSAM and PCL are far more mature
+there. Three executables:
 
 - `pgo_node`: pose graph over `syncai_pointlio`'s odometry and dense body clouds. Keyframes, loop
   closure (small_gicp + `PlanarLoopFactor`), GTSAM iSAM2, the `map -> <robot_id>/pointlio_odom`
@@ -22,7 +20,7 @@ and PCL are far more mature there. Three executables:
   `map_clean_octomap` (default off) it also writes `octomap.bt` (free + occupied, built in the
   same misses pass; never-seen space is unknown, removed voxels are free only if a ray passed
   through them, hit floor-band voxels stay occupied against grazing rays, and enclosed gaps in the floor within
-  `map_clean_floor_fill_radius` of the path are closed) for `octomap_planner`'s 3D global paths. Its outputs
+  `map_clean_floor_fill_radius` of the path are closed) for the 3D global paths of `syncai_global_planner`'s `Octo3D`. Its outputs
   are `map.pcd`, `octomap.bt` and `map_clean.recipe.json`; the 2D map is made from `map.pcd`
   downstream, so the tree must never fail the clean (out of memory drops it, `map.pcd` still
   goes).
@@ -83,7 +81,7 @@ docker exec syncai-robot-3d-mapping bash -lc 'cd /workspace && colcon test --pac
   `map_cloud_file` notice, `map_clean.recipe.json`, `sessions.json`) goes through
   `nlohmann::ordered_json`; do not hand-format JSON again.
 - `syncai_common` and `small_gicp` are colcon packages from `dependencies.repos`; keep those pins in
-  step with the Workspace's `interface.repos` / `third-party.repos`.
+  step with the Workspace's `dependencies.repos` / `third-party.repos`.
 
 ## Real-robot safety
 

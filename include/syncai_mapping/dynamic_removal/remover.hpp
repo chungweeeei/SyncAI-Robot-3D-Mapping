@@ -11,9 +11,9 @@
 // revisited wall is offset and would be deleted). Both exist only after the
 // save.
 //
-// With Params::octomap it also writes octomap.bt for octomap_planner; the
-// misses pass already ray-casts every scan, so the tree costs memory, not a
-// second ray-cast.
+// With Params::octomap it also writes octomap.bt for syncai_global_planner's
+// Octo3D; the misses pass already ray-casts every scan, so the tree costs
+// memory, not a second ray-cast.
 //
 // A resumed map (sessions.json beside poses.txt, more than one mapping run)
 // is judged run by run where the runs disagree: see dynamic_miss_ratio.

@@ -10,8 +10,9 @@
 // closes only enclosed gaps, so a floor no ray looked into stays unknown and
 // the planner refuses it. An operator who knows it is floor marks it; this
 // makes the mark the planner's: the voxel occupied and the body clearance
-// above it observed-free, which is what octomap_planner's surface rules need
-// (no_free_above / clearance_unknown otherwise).
+// above it observed-free, which is what the surface rules of
+// syncai_global_planner's Octo3D need (no_free_above / clearance_unknown
+// otherwise).
 //
 // The tree as the clean wrote it is kept as octomap.raw.bt the first time,
 // and every apply starts from it, so a patch erased in the console really

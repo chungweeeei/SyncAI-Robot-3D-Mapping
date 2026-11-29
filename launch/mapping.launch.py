@@ -8,9 +8,9 @@
 #
 # Parameters come from params/mapping_params.yaml (what every robot shares),
 # then params/models/<robot_model>.yaml (its body: map_clean_min_range,
-# map_clean_lidar_height, map_clean_track_clear_height; robot_model from the INI, g23 when absent, and no
-# model file is a refusal), then map_cloud_dir and resume_last_pose_file (both
-# robot_id-dependent) and start_on_launch on top.
+# map_clean_lidar_height, map_clean_track_clear_height; robot_model from the
+# INI, g23 when absent, and no model file is a refusal), then map_cloud_dir and
+# resume_last_pose_file (both robot_id-dependent) and start_on_launch on top.
 
 import configparser
 import os
@@ -89,8 +89,10 @@ def read_robot_model(config_path: str) -> str:
 
 
 def model_params_file(pkg_share: str, model: str) -> str:
-    """params/models/<model>.yaml in this package's share; raises when it is missing,
-    unreadable, or leaves out one of MODEL_KEYS.
+    """
+    Return params/models/<model>.yaml in this package's share.
+
+    Raises when it is missing, unreadable, or leaves out one of MODEL_KEYS.
 
     Nothing falls back, as in syncai_driver_manager and the Workspace's launches:
     another robot mapping on the G23's lidar height would clean its floor 10+ cm
