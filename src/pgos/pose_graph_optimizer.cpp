@@ -352,14 +352,7 @@ bool PoseGraphOptimizer::verifyCandidate(
     source = voxelized(source, m_config.loop_submap_resolution);
 
   // GICP and the overlap / inlier / fitness / degeneracy gates (registration.h).
-  RegistrationGates gates;
-  gates.resolution = m_config.loop_submap_resolution;
-  gates.max_corr_dist = m_config.loop_gicp_max_corr_dist;
-  gates.inlier_dist = m_config.loop_inlier_dist;
-  gates.min_overlap_ratio = m_config.loop_min_overlap_ratio;
-  gates.min_inlier_ratio = m_config.loop_min_inlier_ratio;
-  gates.score_tresh = m_config.loop_score_tresh;
-  gates.min_xy_info_ratio = m_config.loop_min_xy_info_ratio;
+  const RegistrationGates gates = m_config.loopGates();
   RegistrationReport reg;
   M4D transform = M4D::Identity();
   const bool registered = registerAndScore(
@@ -471,7 +464,7 @@ LoopPair PoseGraphOptimizer::makeLoopPair(
   V3D t_refined = one_pair.gicp_r * m_key_poses[cur_idx].t_global + one_pair.gicp_t;
   const V3D d = t_refined - m_key_poses[loop_idx].t_global;
   const double dyaw = yawOf(r_refined) - yawOf(m_key_poses[loop_idx].r_global);
-  one_pair.planar_meas = V3D(d.x(), d.y(), PlanarLoopFactor::wrapAngle(dyaw));
+  one_pair.planar_meas = V3D(d.x(), d.y(), wrapAngle(dyaw));
   return one_pair;
 }
 
@@ -514,7 +507,7 @@ void PoseGraphOptimizer::smoothAndUpdate()
         pair.source_id,
         gtsam::Vector3(
           target.t_global.x() + pair.planar_meas.x(), target.t_global.y() + pair.planar_meas.y(),
-          PlanarLoopFactor::wrapAngle(yawOf(target.r_global) + pair.planar_meas.z())),
+          wrapAngle(yawOf(target.r_global) + pair.planar_meas.z())),
         noise));
       // The height too, when asked for (see resume_loop_z_sigma_m). The source's z has not
       // moved since makeLoopPair() read it: both run in the same keyframe tick.

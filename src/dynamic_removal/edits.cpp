@@ -22,11 +22,6 @@ namespace
 // The key's range; a value outside it is not a key of any tree.
 constexpr int kKeyMax = 65535;
 
-fs::path tmpPath(const fs::path & dir, const char * name)
-{
-  return dir / (std::string(name) + ".tmp");
-}
-
 }  // namespace
 
 Edits read(const fs::path & dir, const std::string & file)

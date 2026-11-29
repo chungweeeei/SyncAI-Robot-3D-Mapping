@@ -1,6 +1,7 @@
 #pragma once
 #include <small_gicp/pcl/pcl_registration.hpp>
 
+#include "syncai_mapping/pgos/angles.h"
 #include "syncai_mapping/pgos/commons.h"
 
 // Registering one cloud onto another and judging the result: the part of loop verification that
@@ -15,7 +16,6 @@ using GicpRegistration = small_gicp::RegistrationPCL<PointType, PointType>;
 inline constexpr double kCoarseFactor = 3.0;
 
 M3D yawRotation(double yaw);
-double yawOf(const M3D & r);
 M4D toMatrix(const M3D & r, const V3D & t);
 CloudType::Ptr voxelized(const CloudType::Ptr & cloud, double resolution);
 

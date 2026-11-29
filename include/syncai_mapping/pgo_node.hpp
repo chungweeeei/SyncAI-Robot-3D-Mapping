@@ -241,6 +241,34 @@ private:
     std::chrono::steady_clock::time_point started;
   };
   std::vector<MapCleanChild> m_map_clean_children;
+  // One start / resume / reset in flight, from its first check to its return. It claims
+  // m_transitioning (a second one is refused, not queued), pauses the run, and on the way out,
+  // whichever way that is, an early return or an exception, undoes what was not committed: the
+  // phase goes back to what it was, a scan collection is stopped and the claim is released.
+  class RunTransition
+  {
+  public:
+    explicit RunTransition(PGONode & node);
+    ~RunTransition();
+    RunTransition(const RunTransition &) = delete;
+    RunTransition & operator=(const RunTransition &) = delete;
+    // False: another start / resume / reset is running, and this one must change nothing.
+    bool claimed() const { return m_claimed; }
+    // The pause: RESETTING, stored under m_pgo_mutex, when the phase is `required`; then the
+    // status is published. False, with nothing changed, when it is not. saveMapsCB stores IDLE
+    // under the same mutex, so a racing reset either waits behind the save or finds IDLE and is
+    // refused -- it never pauses the run the save just ended.
+    bool pause(uint8_t required);
+    // The new run is in place: called with m_pgo_mutex held, beside the store of its phase.
+    void commit() { m_committed = true; }
+
+  private:
+    PGONode & m_node;
+    bool m_claimed;
+    bool m_paused = false;
+    bool m_committed = false;
+    uint8_t m_previous = syncai_common::msg::MappingStatus::IDLE;
+  };
   // The sequence start_mapping (required_phase IDLE) and reset_mapping (MAPPING) share: pause,
   // reset the LIO, rebuild the graph, resume. On false, `message` says why and the state is
   // unchanged; on true the node is MAPPING. `dropped` counts the run's own keyframes, `unloaded`

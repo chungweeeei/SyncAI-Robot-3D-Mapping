@@ -26,13 +26,6 @@ constexpr double kDistinctYaw = 10.0 * M_PI / 180.0;
 // does, so it stays the size of the place.
 constexpr size_t kCoarseMapVoxelEvery = 2'000'000;
 
-double wrapAngle(double a)
-{
-  while (a > M_PI) a -= 2.0 * M_PI;
-  while (a < -M_PI) a += 2.0 * M_PI;
-  return a;
-}
-
 // 21 bits a coordinate: +-500 km at kScoreVoxel.
 uint64_t cellKey(int64_t x, int64_t y, int64_t z)
 {

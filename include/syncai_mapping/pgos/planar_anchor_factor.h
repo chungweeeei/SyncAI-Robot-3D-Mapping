@@ -41,7 +41,7 @@ public:
     const std::function<gtsam::Vector3(const gtsam::Pose3 &)> err = [meas](const gtsam::Pose3 & p) {
       gtsam::Vector3 e;
       e.head<2>() = p.translation().head<2>() - meas.head<2>();
-      e(2) = PlanarLoopFactor::wrapAngle(PlanarLoopFactor::yawOf(p) - meas(2));
+      e(2) = wrapAngle(PlanarLoopFactor::yawOf(p) - meas(2));
       return e;
     };
     if (H) *H = gtsam::numericalDerivative11<gtsam::Vector3, gtsam::Pose3>(err, pose);

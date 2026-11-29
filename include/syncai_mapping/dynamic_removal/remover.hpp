@@ -43,6 +43,13 @@ inline constexpr const char * kMapFile = "map.pcd";
 // else unknown.
 inline constexpr const char * kOctomapFile = "octomap.bt";
 
+// <dir>/<name>.tmp: what a file here is written as before it is renamed over
+// <name>, and what a new save removes of a clean it stopped.
+inline std::filesystem::path tmpPath(const std::filesystem::path & dir, const char * name)
+{
+  return dir / (std::string(name) + ".tmp");
+}
+
 // One field per CLI flag, per pgo_node ROS parameter (map_clean_<name>) and
 // per key of the sidecar's "params" (kParamFields below). Defaults are
 // mapping_params.yaml's, except the three that are the robot's body

@@ -19,6 +19,7 @@
 #include "syncai_mapping/pgos/gravity_prior_factor.h"
 #include "syncai_mapping/pgos/planar_anchor_factor.h"
 #include "syncai_mapping/pgos/planar_loop_factor.h"
+#include "syncai_mapping/pgos/registration.h"
 #include "syncai_mapping/pgos/scan_context.h"
 
 // A keyframe of the run, or one loaded from a saved map (PoseGraphOptimizer::loadPrior). A loaded
@@ -141,6 +142,22 @@ struct PoseGraphOptimizerConfig
   bool loop_sc_enabled = false;
   double loop_sc_max_range = 20.0;  // m, descriptor radius
   double loop_sc_dist_tresh = 0.2;  // cosine distance, lower = stricter
+
+  // The loop_* values a registration is judged by, as registration.h takes them: what
+  // verifyCandidate uses, and what the session alignment starts from (it registers with the
+  // loops' settings and sets its own, stricter, min_inlier_ratio).
+  RegistrationGates loopGates() const
+  {
+    RegistrationGates gates;
+    gates.resolution = loop_submap_resolution;
+    gates.max_corr_dist = loop_gicp_max_corr_dist;
+    gates.inlier_dist = loop_inlier_dist;
+    gates.min_overlap_ratio = loop_min_overlap_ratio;
+    gates.min_inlier_ratio = loop_min_inlier_ratio;
+    gates.score_tresh = loop_score_tresh;
+    gates.min_xy_info_ratio = loop_min_xy_info_ratio;
+    return gates;
+  }
 
   // ---- A resumed run (loadPrior) only ----
   //

@@ -22,6 +22,7 @@
 #include <string>
 
 #include "syncai_mapping/dynamic_removal/edits.hpp"
+#include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
 #include "syncai_mapping/dynamic_removal/remover.hpp"
 
@@ -38,17 +39,6 @@ void usage()
             << "]\n"
             << "--clearance not given: the track_clear_height <map_dir>/"
             << dr::recipe::kSidecarFile << " records.\n";
-}
-
-bool parseDouble(const std::string & s, double & out)
-{
-  try {
-    size_t used = 0;
-    out = std::stod(s, &used);
-    return used == s.size();
-  } catch (const std::exception &) {
-    return false;
-  }
 }
 
 }  // namespace
@@ -78,7 +68,7 @@ int main(int argc, char ** argv)
     const std::string v = argv[++i];
     bool good = true;
     if (a == "--clearance") {
-      good = parseDouble(v, params.clearance) && params.clearance >= 0.0;
+      good = dr::parseDouble(v, params.clearance) && params.clearance >= 0.0;
     } else if (a == "--edits") {
       // A bare name inside the map directory, like every file there.
       good = !v.empty() && fs::path(v).filename() == fs::path(v);

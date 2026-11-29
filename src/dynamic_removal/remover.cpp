@@ -38,6 +38,13 @@ struct PoseLine
   double tx, ty, tz, qw, qx, qy, qz;
 };
 
+// The 1 m cell of (x, y), as a key: what the per-cell caches of nearby
+// keyframes are looked up by (the local floor, the floor fill's path test).
+long long cellKey(double x, double y)
+{
+  return ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+}
+
 // A keyframe's xy and the floor height under it (z - lidar_height).
 struct FloorRef
 {
@@ -199,11 +206,6 @@ struct RunCounts
   }
 };
 
-fs::path tmpPath(const fs::path & dir, const char * name)
-{
-  return dir / (std::string(name) + ".tmp");
-}
-
 void savePcd(const fs::path & tmp, const pcl::PointCloud<pcl::PointXYZI> & cloud)
 {
   // pcl's what() holds the absolute path, and this text lands in the sidecar.
@@ -275,7 +277,7 @@ size_t fillFloor(
   // Keyframes within r of a 1 m cell, cached per cell.
   std::unordered_map<long long, std::vector<FloorRef>> near;
   auto nearPath = [&](double x, double y, double fz) {
-    const long long k = ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+    const long long k = cellKey(x, y);
     auto it = near.find(k);
     if (it == near.end()) {
       const double cx = std::floor(x) + .5, cy = std::floor(y) + .5, reach = r + 0.75;
@@ -530,7 +532,7 @@ bool cleanImpl(
   };
   std::unordered_map<long long, std::vector<CellFloor>> cell_floors;  // ascending f
   auto localFloor = [&](double x, double y, double z) {
-    const long long k = ((long long)std::floor(x) << 32) ^ (long long)(std::floor(y) + 1e6);
+    const long long k = cellKey(x, y);
     auto it = cell_floors.find(k);
     if (it == cell_floors.end()) {
       const double cx = std::floor(x) + .5, cy = std::floor(y) + .5;

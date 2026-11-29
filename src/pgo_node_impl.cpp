@@ -471,14 +471,11 @@ void PGONode::loadParameters()
   auto & ra = m_node_config.resume_aligner;
   ra.gicp_num_threads = m_pgo_config.loop_gicp_num_threads;
   ra.gicp_num_neighbors = m_pgo_config.loop_gicp_num_neighbors;
-  ra.gates.resolution = m_pgo_config.loop_submap_resolution;
-  ra.gates.max_corr_dist = m_pgo_config.loop_gicp_max_corr_dist;
-  ra.gates.inlier_dist = m_pgo_config.loop_inlier_dist;
-  ra.gates.min_overlap_ratio = m_pgo_config.loop_min_overlap_ratio;
-  ra.gates.score_tresh = m_pgo_config.loop_score_tresh;
-  ra.gates.min_xy_info_ratio = m_pgo_config.loop_min_xy_info_ratio;
+  // The loops' gates, with the alignment's own inlier ratio (SessionAlignerConfig's default).
+  const double resume_min_inlier_ratio = ra.gates.min_inlier_ratio;
+  ra.gates = m_pgo_config.loopGates();
   ra.gates.min_inlier_ratio =
-    this->declare_parameter("resume_min_inlier_ratio", ra.gates.min_inlier_ratio);
+    this->declare_parameter("resume_min_inlier_ratio", resume_min_inlier_ratio);
   ra.min_source_inlier_ratio =
     this->declare_parameter("resume_min_scan_inlier_ratio", ra.min_source_inlier_ratio);
   ra.max_tilt_deg = this->declare_parameter("resume_max_tilt_deg", ra.max_tilt_deg);
@@ -752,13 +749,8 @@ void PGONode::timerCB()
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
   if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
-    const double res = m_node_config.map_cloud_resolution;
-    CloudType::Ptr preview(new CloudType);
-    pcl::VoxelGrid<PointType> voxel_filter;
-    voxel_filter.setLeafSize(res, res, res);
-    voxel_filter.setInputCloud(cp.cloud);
-    voxel_filter.filter(*preview);
-    m_pgo->keyPoses().back().preview_cloud = preview;
+    m_pgo->keyPoses().back().preview_cloud =
+      voxelized(cp.cloud, m_node_config.map_cloud_resolution);
   }
 
   m_pgo->searchForLoopPairs();
@@ -880,14 +872,6 @@ void PGONode::mergeAndPublishMapCloud(
   // pass over the dense clouds (the centroids shift by a fraction of a voxel); it is a preview.
   constexpr size_t kMergeVoxelEvery = 2'000'000;
   const double res = m_node_config.map_cloud_resolution;
-  pcl::VoxelGrid<PointType> voxel_filter;
-  if (res > 0) voxel_filter.setLeafSize(res, res, res);
-  auto voxelize = [&](CloudType::Ptr & cloud) {
-    CloudType::Ptr out(new CloudType);
-    voxel_filter.setInputCloud(cloud);
-    voxel_filter.filter(*out);
-    cloud = out;
-  };
 
   auto mergeKeyframes = [&](size_t begin, size_t end) {
     CloudType::Ptr merged(new CloudType);
@@ -900,11 +884,11 @@ void PGONode::mergeAndPublishMapCloud(
       *merged += world_cloud;
       since_voxel += world_cloud.size();
       if (res > 0 && since_voxel >= kMergeVoxelEvery) {
-        voxelize(merged);
+        merged = voxelized(merged, res);
         since_voxel = 0;
       }
     }
-    if (res > 0 && since_voxel > 0) voxelize(merged);
+    if (res > 0 && since_voxel > 0) merged = voxelized(merged, res);
     return merged;
   };
 
@@ -1031,8 +1015,38 @@ bool PGONode::resetLio(
   return true;
 }
 
+PGONode::RunTransition::RunTransition(PGONode & node)
+: m_node(node), m_claimed(!node.m_transitioning.exchange(true))
+{
+}
+
+PGONode::RunTransition::~RunTransition()
+{
+  if (!m_claimed) return;
+  // Only a resume raises it, and only this transition could have: lowered whatever the exit.
+  m_node.m_state.collecting.store(false);
+  if (m_paused && !m_committed) {
+    m_node.m_state.phase.store(m_previous);
+    m_node.publishStatus();
+  }
+  m_node.m_transitioning.store(false);
+}
+
+bool PGONode::RunTransition::pause(uint8_t required)
+{
+  {
+    std::lock_guard<std::mutex> pgo_lock(m_node.m_pgo_mutex);
+    m_previous = m_node.m_state.phase.load();
+    if (m_previous != required) return false;
+    m_node.m_state.phase.store(syncai_common::msg::MappingStatus::RESETTING);
+    m_paused = true;
+  }
+  m_node.publishStatus();
+  return true;
+}
+
 // Ordered so the only fallible step runs before anything is destroyed; every failure exits
-// through the guard that restores the previous phase, so there is no half-reset.
+// through the RunTransition that restores the previous phase, so there is no half-reset.
 bool PGONode::beginRun(
   bool reset_lio, uint8_t required_phase, std::string & message, double & last_odom_time,
   uint32_t & dropped, uint32_t & unloaded)
@@ -1048,43 +1062,17 @@ bool PGONode::beginRun(
   // ---- Phase 1: pause. ----
   //
   // RESETTING keeps the odometry discontinuity out of the graph: no sleep or slack window needed.
-  if (m_transitioning.exchange(true)) {
+  RunTransition transition(*this);
+  if (!transition.claimed()) {
     message = "A start, resume or reset is already running";
     return false;
   }
-  // Every early return (or exception) restores the phase and clears the flag. `armed`: paused, as
-  // opposed to refused before anything changed.
-  struct ResumeGuard
-  {
-    PGONode * self;
-    uint8_t prev = MappingStatus::IDLE;
-    bool armed = false;
-    bool committed = false;
-    ~ResumeGuard()
-    {
-      if (armed && !committed) {
-        self->m_state.phase.store(prev);
-        self->publishStatus();
-      }
-      self->m_transitioning.store(false);
-    }
-  } resume_guard{this};
-
-  {
-    // saveMapsCB stores IDLE under this mutex, so a racing reset either waits behind the save
-    // or sees IDLE and is refused -- never pauses the run the save just ended.
-    std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
-    resume_guard.prev = m_state.phase.load();
-    if (resume_guard.prev != required_phase) {
-      message = is_start
-                  ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
-                  : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
-      return false;
-    }
-    m_state.phase.store(MappingStatus::RESETTING);
-    resume_guard.armed = true;
+  if (!transition.pause(required_phase)) {
+    message = is_start
+                ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
+                : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
+    return false;
   }
-  publishStatus();
 
   // ---- Phase 2: reset the front end. The only fallible step. ----
   //
@@ -1104,10 +1092,10 @@ bool PGONode::beginRun(
     m_state.accept_after_time.store(
       reset_lio ? last_odom_time : (is_start ? m_state.last_seen_time.load() : 0.0));
     m_state.phase.store(MappingStatus::MAPPING);
-    resume_guard.committed = true;
+    transition.commit();
   }
 
-  // ---- Phase 4: resume (the guard clears m_transitioning). ----
+  // ---- Phase 4: resume (the transition releases m_transitioning). ----
   publishStatus();
   return true;
 }
@@ -1220,27 +1208,13 @@ void PGONode::resumeMappingCB(
     RCLCPP_ERROR(this->get_logger(), "[PGONode][%s] %s", tag, message.c_str());
   };
 
-  if (m_transitioning.exchange(true)) {
+  // Every early return (or exception) below puts the phase back to IDLE once it was paused, stops
+  // a collection in flight and releases the claim.
+  RunTransition transition(*this);
+  if (!transition.claimed()) {
     response->message = "A start, resume or reset is already running";
     return;
   }
-  // Every early return (or exception) puts the phase back to IDLE once it was paused, stops a
-  // collection in flight and clears the flag.
-  struct ResumeGuard
-  {
-    PGONode * self;
-    bool armed = false;
-    bool committed = false;
-    ~ResumeGuard()
-    {
-      self->m_state.collecting.store(false);
-      if (armed && !committed) {
-        self->m_state.phase.store(MappingStatus::IDLE);
-        self->publishStatus();
-      }
-      self->m_transitioning.store(false);
-    }
-  } resume_guard{this};
 
   // Cheap refusal before the load. Not yet the authoritative check (that one is under the mutex,
   // below), but nothing can leave IDLE meanwhile: start and reset are held off by
@@ -1267,13 +1241,8 @@ void PGONode::resumeMappingCB(
   // The live merge's input, as timerCB makes it for a new keyframe: without it every merge would
   // stack the saved map's dense clouds.
   if (m_node_config.map_cloud_resolution > 0) {
-    const double res = m_node_config.map_cloud_resolution;
-    pcl::VoxelGrid<PointType> voxel_filter;
-    voxel_filter.setLeafSize(res, res, res);
     for (KeyPoseWithCloud & kp : saved.key_poses) {
-      kp.preview_cloud.reset(new CloudType);
-      voxel_filter.setInputCloud(kp.body_cloud);
-      voxel_filter.filter(*kp.preview_cloud);
+      kp.preview_cloud = voxelized(kp.body_cloud, m_node_config.map_cloud_resolution);
     }
   }
   RCLCPP_INFO(
@@ -1281,16 +1250,10 @@ void PGONode::resumeMappingCB(
     saved.key_poses.size(), saved.session_starts.size(), prior_dir.c_str());
 
   // ---- Phase 2: pause. ----
-  {
-    std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
-    if (m_state.phase.load() != MappingStatus::IDLE) {
-      response->message = "Already mapping: save_maps to finish this run first.";
-      return;
-    }
-    m_state.phase.store(MappingStatus::RESETTING);
-    resume_guard.armed = true;
+  if (!transition.pause(MappingStatus::IDLE)) {
+    response->message = "Already mapping: save_maps to finish this run first.";
+    return;
   }
-  publishStatus();
 
   // ---- Phase 3: reset the front end. From here a failure leaves the odometry reset, which in
   // IDLE is nothing: no run was using it. ----
@@ -1438,7 +1401,7 @@ void PGONode::resumeMappingCB(
     // a scan after this returns.
     m_state.accept_after_time.store(last_pair_time);
     m_state.phase.store(MappingStatus::MAPPING);
-    resume_guard.committed = true;
+    transition.commit();
   }
   publishStatus();
 
@@ -1777,12 +1740,12 @@ void PGONode::removeMapCleanOutputs(const std::filesystem::path & map_dir)
   std::filesystem::remove(map_dir / dynamic_removal::recipe::kSidecarFile, ec);
   // A killed clean's half-written map.pcd (map.pcd itself is rewritten by the save, through its
   // own map.pcd.save.tmp).
-  std::filesystem::remove(map_dir / (std::string(dynamic_removal::kMapFile) + ".tmp"), ec);
+  std::filesystem::remove(dynamic_removal::tmpPath(map_dir, dynamic_removal::kMapFile), ec);
   // An old octomap.bt would describe the previous run, and so would the copy
   // apply_octomap_edits set aside before patching it. octomap_edits.json
   // stays, like keepout.json: hand-marked, and the operator's to redraw.
   std::filesystem::remove(map_dir / dynamic_removal::kOctomapFile, ec);
-  std::filesystem::remove(map_dir / (std::string(dynamic_removal::kOctomapFile) + ".tmp"), ec);
+  std::filesystem::remove(dynamic_removal::tmpPath(map_dir, dynamic_removal::kOctomapFile), ec);
   std::filesystem::remove(map_dir / dynamic_removal::edits::kRawOctomapFile, ec);
   // The sidecar's per-process `map_clean.recipe.json.<pid>.tmp`.
   const std::string prefix = std::string(dynamic_removal::recipe::kSidecarFile) + ".";
