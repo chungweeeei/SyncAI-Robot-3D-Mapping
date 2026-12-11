@@ -102,6 +102,26 @@ def model_params_file(pkg_share: str, model: str) -> str:
     return path
 
 
+def read_lidar_source(config_path: str) -> str:
+    """[sensor.lidar] source: empty is the model's own lidar, anything else names
+    params/models/<model>/<source>.yaml, laid over the model's file."""
+    config = configparser.ConfigParser()
+    config.read(config_path)
+    return config.get("sensor.lidar", "source", fallback="").strip().lower()
+
+
+def source_params_file(pkg_share: str, model: str, source: str) -> str:
+    """params/models/<model>/<source>.yaml; raises when missing, as the model's file does."""
+    path = os.path.join(pkg_share, "params", "models", model, f"{source}.yaml")
+    if not os.path.isfile(path):
+        raise RuntimeError(
+            f"robot_model '{model}', lidar source '{source}' has no params/models/{model}/"
+            f"{source}.yaml in syncai_mapping; add one and rebuild, or fix the INI"
+        )
+    logger.info(f"robot_model '{model}', lidar source '{source}': {path}")
+    return path
+
+
 def launch_setup(context, *args, **kwargs):
     config_path = LaunchConfiguration("system_config").perform(context)
     robot_id = read_robot_id(config_path)
@@ -113,7 +133,11 @@ def launch_setup(context, *args, **kwargs):
 
     pkg_mapping = FindPackageShare("syncai_mapping").find("syncai_mapping")
     params_file = os.path.join(pkg_mapping, "params", "mapping_params.yaml")
-    model_file = model_params_file(pkg_mapping, read_robot_model(config_path))
+    robot_model = read_robot_model(config_path)
+    model_files = [model_params_file(pkg_mapping, robot_model)]
+    lidar_source = read_lidar_source(config_path)
+    if lidar_source:
+        model_files.append(source_params_file(pkg_mapping, robot_model, lidar_source))
 
     # After the params file, so they win.
     overrides = {
@@ -135,10 +159,10 @@ def launch_setup(context, *args, **kwargs):
             executable="pgo_node",
             name="pgo_node",
             output="screen",
-            # The model's file under the same /**/pgo_node key as the shared
-            # one, so it wins key by key; the overrides dict (/**) sets none of
-            # the keys either file does.
-            parameters=[params_file, model_file, overrides],
+            # The model's file (and the lidar source's) under the same
+            # /**/pgo_node key as the shared one, so each wins key by key; the
+            # overrides dict (/**) sets none of the keys the files do.
+            parameters=[params_file, *model_files, overrides],
         ),
     ]
 

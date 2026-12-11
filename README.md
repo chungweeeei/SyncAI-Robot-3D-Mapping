@@ -458,6 +458,12 @@ cut-off as a first guess. A new model's file needs a colcon build before a launc
 `map_clean_lidar_height` must equal the lidar height the Workspace's nav params carry for the
 same model.
 
+**Per lidar source.** With `[sensor.lidar] source` in the INI the launch also loads
+`params/models/<robot_model>/<source>.yaml` after the model's file, and refuses to start without
+it. The M20's `seyond` (its two Seyond lidars with seyond1's IMU in place of the RoboSense and
+`/IMU`) sets `map_clean_lidar_height` 0.68: Point-LIO's body frame is then that IMU, 0.0776 m
+above the vendor's.
+
 | Parameter | Default | Notes |
 |---|---|---|
 | `map_cloud_dir` | `/dev/shm/syncai_pgo` | the launch appends `/<robot_id>` |
