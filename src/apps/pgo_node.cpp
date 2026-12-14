@@ -12,8 +12,9 @@ int main(int argc, char ** argv)
   auto node = std::make_shared<syncai_mapping::PGONode>();
   // Three threads: the default group serialises the timer, subscriptions and save_maps as
   // rclcpp::spin() did; the other two let start / reset_mapping block on the ResetLIO client
-  // without deadlocking (handler on one, response on the other). Hence m_pgo_mutex.
-  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 3);
+  // without deadlocking (handler on one, response on the other). Hence m_pgo_mutex. A fourth for
+  // the AHRS subscription's group, so a blocked start / reset never starves it.
+  rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
   executor.add_node(node);
   executor.spin();
   rclcpp::shutdown();

@@ -109,4 +109,43 @@ private:
   double m_z;
 };
 
+// Experiment: world-z difference between two keyframes, z2 - z1 = dz.
+class HeightBetweenFactor : public gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>
+{
+public:
+  using Base = gtsam::NoiseModelFactor2<gtsam::Pose3, gtsam::Pose3>;
+
+  HeightBetweenFactor(
+    gtsam::Key k1, gtsam::Key k2, double dz, const gtsam::SharedNoiseModel & model)
+  : Base(model, k1, k2), m_dz(dz)
+  {
+  }
+
+  gtsam::Vector evaluateError(
+    const gtsam::Pose3 & p1, const gtsam::Pose3 & p2,
+    boost::optional<gtsam::Matrix &> H1 = boost::none,
+    boost::optional<gtsam::Matrix &> H2 = boost::none) const override
+  {
+    const double dz = m_dz;
+    const std::function<gtsam::Vector1(const gtsam::Pose3 &, const gtsam::Pose3 &)> err =
+      [dz](const gtsam::Pose3 & a, const gtsam::Pose3 & b) {
+        return gtsam::Vector1(b.translation().z() - a.translation().z() - dz);
+      };
+    if (H1)
+      *H1 = gtsam::numericalDerivative21<gtsam::Vector1, gtsam::Pose3, gtsam::Pose3>(err, p1, p2);
+    if (H2)
+      *H2 = gtsam::numericalDerivative22<gtsam::Vector1, gtsam::Pose3, gtsam::Pose3>(err, p1, p2);
+    return err(p1, p2);
+  }
+
+  gtsam::NonlinearFactor::shared_ptr clone() const override
+  {
+    return boost::static_pointer_cast<gtsam::NonlinearFactor>(
+      gtsam::NonlinearFactor::shared_ptr(new HeightBetweenFactor(*this)));
+  }
+
+private:
+  double m_dz;
+};
+
 }  // namespace syncai_mapping

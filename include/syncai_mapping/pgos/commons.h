@@ -3,6 +3,7 @@
 #include <pcl/point_types.h>
 
 #include <Eigen/Eigen>
+#include <optional>
 
 namespace syncai_mapping
 {
@@ -29,6 +30,8 @@ struct CloudWithPose
 {
   CloudType::Ptr cloud;
   PoseWithTime pose;
+  // Experiment: world up in the body frame from an external attitude (the vendor's AHRS).
+  std::optional<V3D> up_ext;
 };
 
 }  // namespace syncai_mapping

@@ -21,6 +21,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,7 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_msgs/msg/string.hpp"
 #include "syncai_common/msg/mapping_status.hpp"
@@ -343,6 +345,10 @@ private:
   std::shared_ptr<message_filters::Synchronizer<message_filters::sync_policies::ApproximateTime<
     sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>>>
     m_sync;
+  // Experiment (env PGO_AHRS_TOPIC): the vendor IMU's orientation as (stamp, up in the body).
+  rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_ahrs_sub;
+  std::mutex m_ahrs_mutex;
+  std::deque<std::pair<double, Eigen::Vector3d>> m_ahrs;
 };
 
 }  // namespace syncai_mapping

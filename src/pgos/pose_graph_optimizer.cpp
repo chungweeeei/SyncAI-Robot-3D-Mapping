@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 
 #include "syncai_mapping/pgos/registration.h"
 
@@ -185,8 +186,11 @@ bool PoseGraphOptimizer::addKeyPose(const CloudWithPose & cloud_with_pose)
   // (m_up_in_odom). A resumed run's first keyframe has its own above.
   if (m_config.keyframe_tilt_sigma_deg > 0.0 && !(first_of_run && idx > 0)) {
     const double s = m_config.keyframe_tilt_sigma_deg * M_PI / 180.0;
+    // Experiment: the external up when there is one, in a run begun empty only (a resumed run's
+    // up is the saved map's, which the AHRS does not know).
+    const V3D g = cloud_with_pose.up_ext && m_prior_count == 0 ? *cloud_with_pose.up_ext : up;
     m_graph.add(GravityPriorFactor(
-      idx, gtsam::Vector3(up.x(), up.y(), up.z()), gtsam::noiseModel::Isotropic::Sigma(3, s)));
+      idx, gtsam::Vector3(g.x(), g.y(), g.z()), gtsam::noiseModel::Isotropic::Sigma(3, s)));
   }
 
   KeyPoseWithCloud item;
@@ -504,6 +508,14 @@ void PoseGraphOptimizer::smoothAndUpdate()
         robustify(gtsam::noiseModel::Diagonal::Variances(gtsam::Vector3(xy_var, xy_var, yaw_var)));
       if (!prior_target) {
         m_graph.add(PlanarLoopFactor(pair.target_id, pair.source_id, pair.planar_meas, noise));
+        // Experiment: the registration's height too, as a z difference (env PGO_LOOP_Z_SIGMA, m).
+        static const double z_sigma =
+          std::getenv("PGO_LOOP_Z_SIGMA") ? std::atof(std::getenv("PGO_LOOP_Z_SIGMA")) : 0.0;
+        if (z_sigma > 0.0)
+          m_graph.add(HeightBetweenFactor(
+            pair.target_id, pair.source_id,
+            m_key_poses[pair.source_id].t_global.z() + pair.registered_dz - target.t_global.z(),
+            gtsam::noiseModel::Isotropic::Sigma(1, z_sigma)));
         continue;
       }
       m_graph.add(PlanarAnchorFactor(
