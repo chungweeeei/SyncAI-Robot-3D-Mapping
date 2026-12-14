@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -78,6 +80,29 @@ PGONode::PGONode() : Node("pgo_node")
   m_sync->setAgePenalty(0.1);
   m_sync->registerCallback(
     std::bind(&PGONode::syncCB, this, std::placeholders::_1, std::placeholders::_2));
+  if (const char * topic = std::getenv("PGO_AHRS_TOPIC")) {
+    // Its own group: in the default one it waited behind timerCB's optimisation and the 200 Hz
+    // samples overflowed the queue (3 keyframes of dp_1125 had none within 50 ms).
+    rclcpp::SubscriptionOptions ahrs_opts;
+    ahrs_opts.callback_group =
+      this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    m_ahrs_sub = this->create_subscription<sensor_msgs::msg::Imu>(
+      topic, rclcpp::SensorDataQoS(rclcpp::KeepLast(100)),
+      [this](sensor_msgs::msg::Imu::ConstSharedPtr m) {
+        const auto & q = m->orientation;
+        // No attitude: REP 145's -1, or the MID360's constant identity (a real filter never is).
+        if (m->orientation_covariance[0] < 0.0 || (q.x == 0.0 && q.y == 0.0 && q.z == 0.0)) return;
+        const Eigen::Vector3d up(
+          2 * (q.x * q.z - q.y * q.w), 2 * (q.y * q.z + q.x * q.w),
+          1 - 2 * (q.x * q.x + q.y * q.y));
+        std::lock_guard<std::mutex> lock(m_ahrs_mutex);
+        m_ahrs.emplace_back(rclcpp::Time(m->header.stamp).seconds(), up);
+        while (m_ahrs.size() > 4000) m_ahrs.pop_front();
+      },
+      ahrs_opts);
+    RCLCPP_WARN(
+      get_logger(), "[PGONode] experiment: keyframe tilt prior from the AHRS on %s", topic);
+  }
   m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
   m_status_timer = this->create_wall_timer(1s, std::bind(&PGONode::statusTimerCB, this));
   m_save_map_srv = this->create_service<syncai_common::srv::SaveMaps>(
@@ -635,6 +660,27 @@ void PGONode::timerCB()
   cp.cloud = CloudType::Ptr(new CloudType);
   pcl::fromROSMsg(*pair.cloud_msg, *cp.cloud);
   pair.cloud_msg.reset();
+  if (m_ahrs_sub) {
+    // The mean AHRS up within 50 ms of the keyframe; none = the LIO's own, as without the topic.
+    Eigen::Vector3d sum = Eigen::Vector3d::Zero();
+    {
+      std::lock_guard<std::mutex> lock(m_ahrs_mutex);
+      for (const auto & [t, u] : m_ahrs)
+        if (std::abs(t - cp.pose.second) < 0.05) sum += u;
+    }
+    const Eigen::Vector3d lio = cp.pose.r.transpose() * Eigen::Vector3d::UnitZ();
+    static int n = 0;
+    if (sum.norm() > 0.5) {
+      cp.up_ext = sum.normalized();
+      if (n++ % 50 == 0)
+        RCLCPP_INFO(
+          get_logger(), "[PGONode][ahrs] keyframe at %.2f: LIO up %.2f deg off the AHRS's",
+          cp.pose.second, std::acos(std::min(1.0, lio.dot(*cp.up_ext))) * 180.0 / M_PI);
+    } else {
+      RCLCPP_WARN(
+        get_logger(), "[PGONode][ahrs] no AHRS sample within 50 ms of %.2f", cp.pose.second);
+    }
+  }
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
   if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
