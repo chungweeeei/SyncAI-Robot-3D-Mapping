@@ -150,24 +150,112 @@ Scan worldScan(
   return s;
 }
 
-// The voxels one scan crosses (free_cells) and ends in (occupied_cells):
-// OctoMap's discretized update truncated at max_range (so occupied matches
-// pass 1's hit keys exactly), plus the clipped rays up to their clip point.
-// Occupied wins within a scan, as in OctoMap.
-void castScan(
-  octomap::OcTree & tree, const Scan & s, const octomap::point3d & origin, double max_range,
-  octomap::KeySet & free_cells, octomap::KeySet & occupied_cells)
+// The voxels of one scan, each once: a flat set that keeps its memory from
+// scan to scan and lists its keys in the order they came, which is along the
+// rays, so the tree is then updated branch by branch. A scan crosses some
+// 300 000 voxels, and octomap::KeySet (a node per key, listed in hash order)
+// made that two thirds of the clean's time.
+class KeyBag
 {
-  tree.computeDiscreteUpdate(s.endpoints, origin, free_cells, occupied_cells, max_range);
-  if (!s.clipped_ends.empty()) {
-    octomap::KeyRay ray;
-    for (octomap::point3d c : s.clipped_ends) {
-      const octomap::point3d d = c - origin;
-      if (max_range > 0.0 && d.norm() > max_range) c = origin + d.normalized() * max_range;
-      if (tree.computeRayKeys(origin, c, ray)) free_cells.insert(ray.begin(), ray.end());
+public:
+  void clear()
+  {
+    keys_.clear();
+    if (++stamp_ == 0) {  // wrapped onto the mark of a free slot
+      std::fill(stamps_.begin(), stamps_.end(), 0);
+      stamp_ = 1;
     }
   }
-  for (const auto & k : occupied_cells) free_cells.erase(k);
+  // False when the key is already in.
+  bool insert(const octomap::OcTreeKey & k)
+  {
+    if ((keys_.size() + 1) * 2 > slots_.size()) grow();
+    size_t i = slotOf(k);
+    for (; stamps_[i] == stamp_; i = (i + 1) & (slots_.size() - 1)) {
+      if (slots_[i] == k) return false;
+    }
+    stamps_[i] = stamp_;
+    slots_[i] = k;
+    keys_.push_back(k);
+    return true;
+  }
+  bool contains(const octomap::OcTreeKey & k) const
+  {
+    if (slots_.empty()) return false;
+    for (size_t i = slotOf(k); stamps_[i] == stamp_; i = (i + 1) & (slots_.size() - 1)) {
+      if (slots_[i] == k) return true;
+    }
+    return false;
+  }
+  const std::vector<octomap::OcTreeKey> & keys() const { return keys_; }
+
+private:
+  size_t slotOf(const octomap::OcTreeKey & k) const
+  {
+    const uint64_t packed = uint64_t(k[0]) | uint64_t(k[1]) << 16 | uint64_t(k[2]) << 32;
+    return (packed * 0x9E3779B97F4A7C15ull) >> shift_;  // the product's top bits
+  }
+  void grow()
+  {
+    --shift_;
+    slots_.assign(size_t(1) << (64 - shift_), octomap::OcTreeKey());
+    stamps_.assign(slots_.size(), 0);
+    stamp_ = 1;
+    std::vector<octomap::OcTreeKey> keys;
+    keys.swap(keys_);
+    for (const auto & k : keys) insert(k);
+  }
+
+  std::vector<octomap::OcTreeKey> keys_, slots_;
+  std::vector<uint32_t> stamps_;  // a slot is taken when it holds stamp_
+  uint32_t stamp_ = 1;
+  int shift_ = 64 - 9;  // 64 - log2(slots); small, so that a test's scan grows it too
+};
+
+// The voxels one scan crosses (free_cells) and ends in (occupied):
+// OcTree::computeDiscreteUpdate's own steps, one ray per endpoint voxel to its
+// centre, truncated at max_range (so occupied matches pass 1's hit keys
+// exactly), plus the clipped rays up to their clip point. Occupied wins within
+// a scan, as in OctoMap.
+struct ScanCells
+{
+  KeyBag ends, crossed, occupied;
+  std::vector<octomap::OcTreeKey> free_cells;
+};
+
+void castScan(
+  const octomap::OcTree & tree, const Scan & s, const octomap::point3d & origin, double max_range,
+  ScanCells & cells)
+{
+  cells.ends.clear();
+  cells.crossed.clear();
+  cells.occupied.clear();
+  octomap::KeyRay ray;
+  auto cross = [&](const octomap::point3d & end) {
+    if (!tree.computeRayKeys(origin, end, ray)) return;
+    for (const auto & k : ray) cells.crossed.insert(k);
+  };
+  for (const auto & e : s.endpoints) {
+    const octomap::OcTreeKey end_key = tree.coordToKey(e);
+    if (!cells.ends.insert(end_key)) continue;
+    const octomap::point3d p = tree.keyToCoord(end_key);
+    if (max_range < 0.0 || (p - origin).norm() <= max_range) {
+      cross(p);
+      octomap::OcTreeKey k;
+      if (tree.coordToKeyChecked(p, k)) cells.occupied.insert(k);
+    } else {
+      cross(origin + (p - origin).normalized() * static_cast<float>(max_range));
+    }
+  }
+  for (octomap::point3d c : s.clipped_ends) {
+    const octomap::point3d d = c - origin;
+    if (max_range > 0.0 && d.norm() > max_range) c = origin + d.normalized() * max_range;
+    cross(c);
+  }
+  cells.free_cells.clear();
+  for (const auto & k : cells.crossed.keys()) {
+    if (!cells.occupied.contains(k)) cells.free_cells.push_back(k);
+  }
 }
 
 // Per-scan counts and the verdict, keyed on HIT voxels only: keying every
@@ -428,11 +516,12 @@ struct Clean
   std::vector<size_t> run_starts = {0};
   RunCounts runs;
   // Key arithmetic and ray traversal, and with params.octomap the tree itself.
-  // Not const: computeDiscreteUpdate uses scratch members.
   octomap::OcTree tree;
   const double band = params.floor_band, dyn_band = params.floor_band_dynamic,
                maxh = params.dynamic_max_height, rad = params.floor_radius;
   CountMap counts;
+  // Every point of every patch read (pass 1): the size pass 3's map can reach.
+  size_t patch_points = 0;
   // The tree is (still) being built: Params::octomap, until dropTree().
   bool building = params.octomap;
   // localFloor's cache: the floors of the keyframes near a 1 m cell.
@@ -524,6 +613,7 @@ struct Clean
       for (const auto & k : clipped_keys) ++countsOf(k).clipped;
       out.clipped_rays += scan.clipped_ends.size();
       out.points += scan.endpoints.size() + scan.clipped_ends.size();
+      patch_points += cloud.size();
       ++out.keyframes;
       if (progress && !progress("hits", out.keyframes + out.skipped_patches, poses.size())) {
         return false;
@@ -547,6 +637,7 @@ struct Clean
   {
     size_t done = 0;
     runs.misses.assign(runs.hits.size(), 0);
+    ScanCells cells;
     for (size_t i = 0; i < poses.size(); ++i) {
       const PoseLine & p = poses[i];
       const size_t run = runOf(i);
@@ -554,11 +645,10 @@ struct Clean
       Eigen::Quaterniond q;
       Eigen::Vector3d t;
       if (loadPatch(dir, p, cloud, q, t)) {
-        octomap::KeySet free_cells, occupied_cells;
         castScan(
           tree, worldScan(cloud, q, t, params), octomap::point3d(p.tx, p.ty, p.tz),
-          params.max_range, free_cells, occupied_cells);
-        for (const auto & k : free_cells) {
+          params.max_range, cells);
+        for (const auto & k : cells.free_cells) {
           auto it = counts.find(k);
           if (it == counts.end()) continue;
           ++it->second.misses;
@@ -566,8 +656,8 @@ struct Clean
         }
         if (building) {
           try {
-            for (const auto & k : free_cells) tree.updateNode(k, false, true);
-            for (const auto & k : occupied_cells) tree.updateNode(k, true, true);
+            for (const auto & k : cells.free_cells) tree.updateNode(k, false, true);
+            for (const auto & k : cells.occupied.keys()) tree.updateNode(k, true, true);
           } catch (const std::bad_alloc &) {
             dropTree("out of memory building the tree; try a coarser voxel_size");
           }
@@ -808,7 +898,9 @@ struct Clean
   // poses.txt's 6 significant digits are sub-millimetre at site scale.
   bool writeMap()
   {
+    // Once: grown a keyframe at a time, the map was copied whole for each.
     pcl::PointCloud<pcl::PointXYZI> map;
+    map.reserve(patch_points);
     size_t done = 0;
     for (const auto & p : poses) {
       pcl::PointCloud<pcl::PointXYZI> cloud, world;
@@ -816,7 +908,6 @@ struct Clean
       Eigen::Vector3d t;
       if (loadPatch(dir, p, cloud, q, t)) {
         pcl::transformPointCloud(cloud, world, t, q);
-        map.reserve(map.size() + world.size());
         for (size_t i = 0; i < cloud.size(); ++i) {
           // Pass 1's double arithmetic, so a point lands in its counted voxel.
           const auto & b = cloud[i];
