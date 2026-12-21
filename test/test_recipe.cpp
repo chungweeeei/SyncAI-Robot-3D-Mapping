@@ -144,6 +144,8 @@ TEST(RecipeDocument, KeysAndTheirOrderArePinned)
     "rgb_image_masked",
     "rgb_points_seen",
     "rgb_points_filled",
+    "rgb_gain_min",
+    "rgb_gain_max",
     "rgb_color_std",
     "rgb_error",
     "elapsed_s"};

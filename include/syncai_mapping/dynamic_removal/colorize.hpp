@@ -12,6 +12,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <utility>
 #include <vector>
 
 #include "syncai_mapping/pgos/keyframe_images.h"
@@ -30,6 +31,28 @@ double foldAngle(const CameraRecord & camera);
 bool projectPoint(
   const CameraRecord & camera, double max_angle, const Eigen::Vector3d & p, double & u, double & v);
 
+// How much a pixel says of its surface's colour, in (0, 1]: most at mid
+// brightness, little where it is burnt out or black (the well-exposedness of
+// Mertens' exposure fusion).
+float exposureWeight(const std::array<uint8_t, 3> & rgb);
+
+// One frame's pixels of one voxel, summed under their weights.
+struct ColourObs
+{
+  uint32_t frame, voxel;
+  float w;       // the weights
+  float sum[3];  // weight x (r, g, b)
+};
+
+// A gain per frame and channel under which the frames agree on the voxels
+// more than one of them saw: the camera's exposure and white balance change
+// along a run, and one wall is then two colours. Least squares on the log
+// colours, each gain held to 1 by a share of its frame's evidence, so a run
+// from a dark hall into daylight is levelled where frames overlap, not made
+// one exposure. A frame that shares no voxel keeps 1.
+std::vector<std::array<float, 3>> solveGains(
+  const std::vector<ColourObs> & obs, size_t frames, size_t voxels);
+
 class Colorizer
 {
 public:
@@ -38,10 +61,12 @@ public:
 
   // The pixels that do not show the scene: a fisheye's barrel round its image
   // circle, the robot's own body in view. Both move with the camera, so they
-  // are what hardly changes over these frames (a spread of the map's is
-  // enough); sample() then refuses them. Returns the share of the frame
-  // masked; 0 when nothing is, or the frames are too few to tell.
-  double findStillMask(const std::vector<std::filesystem::path> & frames);
+  // are what hardly changes from one keyframe's frame to the next one's (each
+  // pair is two such frames; a spread of the map's is enough); sample() then
+  // refuses them. Returns the share of the frame masked; 0 when nothing is,
+  // the pairs are too few to tell, or the robot hardly moved in them.
+  double findStillMask(
+    const std::vector<std::pair<std::filesystem::path, std::filesystem::path>> & pairs);
 
   // The frame the next sample() calls read. False, and none loaded, when the
   // file is missing, is not an image, or is not the camera's size.

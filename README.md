@@ -303,24 +303,35 @@ points of `map.pcd`, the same ones in the same order, as `x y z rgb` (PCL's `Poi
   ```
 - **`clean_map` colours in its map pass.** Each kept point is projected into its own keyframe's
   frame (`equidistant`, `plumb_bob` or `rational_polynomial`; another model is refused with the
-  reason) and takes that pixel. A point is not coloured from behind the camera, past the angle
-  where a fisheye's polynomial folds back, or from a pixel that **moves with the camera** — the
-  lens barrel round a fisheye's image circle, the robot's own body in view (the M20's front
-  camera sees its own nose). Over some 50 of the map's own frames the clean masks the pixels
-  whose brightness spreads less than 12 (of 255; the body) or that are darker than 40 in most
-  of them (the barrel, whose edge flares), grown 20 px (`rgb_image_masked`, the share of the
-  frame; no mask when it would be over half, a robot that hardly moved). A lidar sees all round
-  and the camera forward only, so most points are seen by no frame: such a point takes the mean colour of its
-  0.1 m voxel, or, where no point of the voxel was seen, grey from its intensity.
+  reason) and takes that pixel. A point is not coloured from behind the camera, past the angle where
+  a fisheye's polynomial folds back, or from a pixel that **moves with the camera** — the lens
+  barrel round a fisheye's image circle, the robot's own body in view (the M20's front camera sees
+  its own nose). Over some 50 keyframes of the map, each with the next one, the clean masks the
+  pixels that change from one frame to the next less than a quarter of what the picture does (the
+  body; not its spread over the run, since its brightness follows the light from hall to yard) or
+  that are darker than 40 in most of them (the barrel, whose edge flares), grown 20 px
+  (`rgb_image_masked`, the share of the frame; no mask when the picture hardly changes, a robot that
+  hardly moved, or when it would be over half). A lidar sees all round and the camera forward only,
+  so most points are seen by no frame: such a point takes the colour of its 0.1 m voxel — the mean
+  of every frame's pixels of it, each weighted by how well exposed it is (most at mid brightness)
+  over its range — or, where no point of the voxel was seen, grey from its intensity. A pixel burnt
+  out to white (every channel at 250 or more) gives way to its voxel's colour too.
+- **The frames are levelled first.** The camera's exposure and white balance change along a
+  run, so one wall is two colours in two frames. The clean solves a gain per frame and channel
+  (least squares on the log colours of the voxels more than one frame saw; `solveGains`) and
+  colours every point under its frame's gain. Each gain is held to 1 by a tenth of its frame's
+  evidence: frames that overlap agree, and a run from a dark hall into daylight is still not
+  made one exposure.
 - **Colour never fails the clean.** No `images.json`, an unreadable one, a camera model it does
   not know, out of memory: `map.pcd` and `octomap.bt` are written as always, and the sidecar's
   `rgb_error` says why there is no `map_rgb.pcd`. A keyframe whose JPEG is missing or broken
   costs only its own points' colour.
-- **The sidecar's `measurements`** say what happened: `rgb_written`, `rgb_keyframes` (frames
-  read), `rgb_points_seen` / `rgb_points_filled` (coloured from a frame / from their voxel; the
-  rest are grey), `rgb_image_masked` (share of the frame never used, 0 = none) and `rgb_color_std`,
-  the mean over voxels of the spread of brightness among the points seen in one voxel — lower is
-  frames that agree, which is what `image_latency_sec` is set by.
+- **The sidecar's `measurements`** say what happened: `rgb_written`, `rgb_keyframes` (frames read),
+  `rgb_points_seen` / `rgb_points_filled` (coloured from a frame / from their voxel; the rest are
+  grey), `rgb_gain_min` / `rgb_gain_max` (the least and most a frame was brightened by the
+  levelling, 1 = as exposed), `rgb_image_masked` (share of the frame never used, 0 = none) and
+  `rgb_color_std`, the mean over voxels of the spread of brightness among the points seen in one
+  voxel — lower is frames that agree, which is what `image_latency_sec` is set by.
 - **`resume_mapping` carries the saved frames on** only when the camera now is the camera then
   (model, size, `k`, `d`, mount); otherwise the new map is saved without the old run's frames,
   with a warning naming what differs. The save says how many keyframes kept a frame.
@@ -329,9 +340,16 @@ points of `map.pcd`, the same ones in the same order, as `x y z rgb` (PCL's `Poi
 beside a 10 Hz lidar): re-picking every keyframe's frame at a shifted time and re-cleaning gave
 `rgb_color_std` 23.9 at −90 ms, 22.6 at −57, 20.8 at −23, **19.5 at +10** (what `0.0` picks),
 21.4 at +43, 22.9 at +77, 23.8 at +110: the minimum sits within a frame of zero, so it stays 0.
+The M20's RTSP cameras stamp a frame 40 ms after its exposure (m20_103, 2026-12: the image's
+flow against `lio_odom`'s yaw rate, turning in place; front 40 ms, rear 38 ms), which its model
+file sets. Re-picking `m20_103_1218`'s frames (3303 keyframes, camera at 10 Hz) at +40 ms took
+`rgb_color_std` from 22.7 to 21.6, levelling the frames from there to 20.8, and masking the
+whole of its nose to 18.6 (unmasked, the nose colours the floor just ahead of the robot, in dark
+arcs along the path).
 
-Not compensated: the robot's motion over `dt` (≤ 50 ms), and the camera's own exposure. The
-mount is the URDF's; a robot whose camera sits off it is coloured off by that much.
+Not compensated: the robot's motion over `dt` (≤ 50 ms), and what changes with the view (a
+shiny floor's reflections). The mount is the URDF's; a robot whose camera sits off it is
+coloured off by that much.
 
 ### Ground patches
 

@@ -10,6 +10,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "syncai_mapping/dynamic_removal/colorize.hpp"
@@ -97,7 +98,9 @@ TEST(Colorize, WhatMovesWithTheCameraColoursNothing)
     cv::Mat picture(c.height, c.width, CV_8UC3, cv::Scalar(0, 0, 0));
     cv::circle(picture, cv::Point(640, 360), 600, cv::Scalar::all(120 + 12 * i), cv::FILLED);
     cv::rectangle(picture, cv::Rect(100 * i, 200, 150, 300), cv::Scalar(5, 5, 5), cv::FILLED);
-    cv::rectangle(picture, cv::Rect(500, 640, 300, 80), cv::Scalar(80, 80, 80), cv::FILLED);
+    // The body is lit as the scene is: over the run its brightness spreads, frame to frame not.
+    const cv::Scalar body = cv::Scalar::all(60 + 20 * (i / 5));
+    cv::rectangle(picture, cv::Rect(500, 640, 300, 80), body, cv::FILLED);
     std::vector<uint8_t> jpeg;
     ASSERT_TRUE(cv::imencode(".jpg", picture, jpeg));
     frames.push_back(dir / (std::to_string(i) + ".jpg"));
@@ -119,11 +122,13 @@ TEST(Colorize, WhatMovesWithTheCameraColoursNothing)
   EXPECT_TRUE(colour.sample(corner, rgb));  // before the mask is known: the barrel's black
   EXPECT_LT(rgb[0], 30);
 
-  // Too few frames to tell a wall seen in all of them from the barrel.
-  EXPECT_EQ(colour.findStillMask({frames[0], frames[1]}), 0.0);
+  // Too few pairs to tell.
+  EXPECT_EQ(colour.findStillMask({{frames[0], frames[1]}}), 0.0);
   // The same frame over and over: a robot that never moved, not a barrel.
-  EXPECT_EQ(colour.findStillMask(std::vector<fs::path>(10, frames[0])), 0.0);
-  const double masked = colour.findStillMask(frames);
+  EXPECT_EQ(colour.findStillMask({10, {frames[0], frames[0]}}), 0.0);
+  std::vector<std::pair<fs::path, fs::path>> pairs;
+  for (size_t i = 0; i + 1 < frames.size(); ++i) pairs.emplace_back(frames[i], frames[i + 1]);
+  const double masked = colour.findStillMask(pairs);
   EXPECT_GT(masked, 0.1);
   EXPECT_LT(masked, 0.4);
   EXPECT_FALSE(colour.sample(corner, rgb));

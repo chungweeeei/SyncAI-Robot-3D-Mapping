@@ -310,6 +310,10 @@ void savePcd(const fs::path & tmp, const pcl::PointCloud<pcl::PointXYZI> & cloud
   }
 }
 
+// A pixel with every channel at or above this is burnt out: white whatever it showed.
+constexpr uint32_t kBurnt = 250;
+constexpr uint32_t kNoObs = std::numeric_limits<uint32_t>::max();
+
 uint32_t packRgb(uint32_t r, uint32_t g, uint32_t b)
 {
   return r << 16 | g << 8 | b;  // pcl::PointXYZRGB's
@@ -609,12 +613,11 @@ struct Clean
   std::map<size_t, double> frames;  // the keyframes saved with a frame
   std::vector<uint32_t> rgb;        // per kept point, packRgb()
   std::vector<bool> seen;           // whether its own keyframe's frame shows it
-  struct VoxelColour
-  {
-    uint32_t r = 0, g = 0, b = 0, n = 0;
-    double lum = 0.0, lum2 = 0.0;  // brightness and its square, summed
-  };
-  std::unordered_map<octomap::OcTreeKey, VoxelColour, octomap::OcTreeKey::KeyHash> voxel_colours;
+  // What the frames' gains are solved from and the voxels' colours made of.
+  std::vector<ColourObs> obs;
+  std::unordered_map<octomap::OcTreeKey, uint32_t, octomap::OcTreeKey::KeyHash> voxel_ids;
+  std::vector<uint32_t> voxel_obs;  // per voxel id: its newest ColourObs
+  std::vector<size_t> frame_first;  // per frame read: where its keyframe's points begin in rgb
   bool rgb_ready = false;  // map_rgb.pcd.tmp is written
 
   void dropColour(const std::string & why)
@@ -622,7 +625,8 @@ struct Clean
     colour.reset();
     std::vector<uint32_t>().swap(rgb);
     std::vector<bool>().swap(seen);
-    voxel_colours.clear();
+    std::vector<ColourObs>().swap(obs);
+    voxel_ids.clear();
     rgb_ready = false;
     std::error_code ec;
     fs::remove(tmpPath(dir, kMapRgbFile), ec);
@@ -640,12 +644,15 @@ struct Clean
         throw std::runtime_error(std::string(kImagesFile) + " cannot be used (" + why + ")");
       }
       colour = std::make_unique<Colorizer>(camera);
-      // Some 50 frames from all along the run say what moves with the camera.
-      std::vector<fs::path> spread;
+      // Some 50 keyframes from all along the run, each with the next one,
+      // say what moves with the camera.
+      std::vector<std::pair<fs::path, fs::path>> spread;
       const size_t every = std::max<size_t>(1, frames.size() / 50);
       size_t n = 0;
       for (const auto & [index, dt] : frames) {
-        if (n++ % every == 0) spread.push_back(dir / kImagesDir / imageName(index));
+        if (n++ % every != 0 || !frames.count(index + 1)) continue;
+        spread.emplace_back(
+          dir / kImagesDir / imageName(index), dir / kImagesDir / imageName(index + 1));
       }
       out.rgb_image_masked = colour->findStillMask(spread);
       // Once, as the map: push_back below then never allocates.
@@ -668,68 +675,117 @@ struct Clean
     } catch (const std::exception &) {
       return false;
     }
+    frame_first.push_back(rgb.size());
     ++out.rgb_keyframes;
     return true;
   }
 
-  // The colour of one kept point, in the order map.pcd holds them.
+  // The colour of one kept point, in the order map.pcd holds them: its own
+  // frame's pixel as the camera gave it, until finishColour().
   void colourPoint(
     bool frame, const Eigen::Vector3d & body, float intensity, const octomap::OcTreeKey * key)
   {
     std::array<uint8_t, 3> c;
     const bool shown = frame && colour->sample(body, c);
-    if (shown) {
-      ++out.rgb_points_seen;
-      if (key) {
-        try {
-          VoxelColour & v = voxel_colours[*key];
-          const double lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
-          v.r += c[0];
-          v.g += c[1];
-          v.b += c[2];
-          ++v.n;
-          v.lum += lum;
-          v.lum2 += lum * lum;
-        } catch (const std::bad_alloc &) {
-          dropColour("out of memory colouring the map");
-          return;
-        }
-      }
-    } else {
-      // Until fillColour(): the lidar's intensity as grey.
+    if (!shown) {
+      // The lidar's intensity as grey.
       c.fill(static_cast<uint8_t>(std::clamp(intensity, 0.0f, 255.0f)));
+    } else if (key) {
+      try {
+        const auto [voxel, fresh] = voxel_ids.try_emplace(*key, voxel_obs.size());
+        if (fresh) voxel_obs.push_back(kNoObs);
+        uint32_t & newest = voxel_obs[voxel->second];
+        const uint32_t now = static_cast<uint32_t>(frame_first.size() - 1);
+        if (newest == kNoObs || obs[newest].frame != now) {
+          newest = static_cast<uint32_t>(obs.size());
+          obs.push_back({now, voxel->second, 0.0f, {0.0f, 0.0f, 0.0f}});
+        }
+        // A well exposed pixel from near says most of the voxel's colour.
+        const float w = exposureWeight(c) / static_cast<float>(std::max(1.0, body.norm()));
+        ColourObs & o = obs[newest];
+        o.w += w;
+        for (int k = 0; k < 3; ++k) o.sum[k] += w * c[k];
+      } catch (const std::bad_alloc &) {
+        dropColour("out of memory colouring the map");
+        return;
+      }
     }
     rgb.push_back(packRgb(c[0], c[1], c[2]));
     seen.push_back(shown);
   }
 
-  // A point no frame shows takes its voxel's mean colour, when another
-  // keyframe's frame gave that voxel one; then the file.
+  // The frames levelled against each other (solveGains), then a point no
+  // frame shows, or shows burnt out, takes its voxel's colour, when a frame
+  // gave that voxel one; then the file.
   void finishColour(const pcl::PointCloud<pcl::PointXYZI> & map)
   {
     if (!colour) return;
     try {
       if (out.rgb_keyframes == 0) throw std::runtime_error("no keyframe's camera frame was read");
+      const auto gains = solveGains(obs, frame_first.size(), voxel_obs.size());
+      out.rgb_gain_min = out.rgb_gain_max = 1.0;
+      for (const auto & g : gains) {
+        const double brightness = 0.299 * g[0] + 0.587 * g[1] + 0.114 * g[2];
+        out.rgb_gain_min = std::min(out.rgb_gain_min, brightness);
+        out.rgb_gain_max = std::max(out.rgb_gain_max, brightness);
+      }
+
+      struct VoxelColour
+      {
+        float sum[3] = {0.0f, 0.0f, 0.0f}, w = 0.0f;  // of every frame's pixels, levelled
+        uint32_t n = 0;
+        double lum = 0.0, lum2 = 0.0;  // brightness of its points and its square, summed
+      };
+      std::vector<VoxelColour> voxels(voxel_obs.size());
+      for (const auto & o : obs) {
+        VoxelColour & v = voxels[o.voxel];
+        v.w += o.w;
+        for (int k = 0; k < 3; ++k) v.sum[k] += gains[o.frame][k] * o.sum[k];
+      }
+      std::vector<ColourObs>().swap(obs);
+
+      size_t f = 0;
       for (size_t i = 0; i < map.size(); ++i) {
-        if (seen[i]) continue;
+        while (f + 1 < frame_first.size() && i >= frame_first[f + 1]) ++f;
+        VoxelColour * v = nullptr;
         octomap::OcTreeKey key;
-        if (!tree.coordToKeyChecked(map[i].x, map[i].y, map[i].z, key)) continue;
-        const auto it = voxel_colours.find(key);
-        if (it == voxel_colours.end()) continue;
-        const VoxelColour & v = it->second;
-        rgb[i] = packRgb(v.r / v.n, v.g / v.n, v.b / v.n);
+        if (tree.coordToKeyChecked(map[i].x, map[i].y, map[i].z, key)) {
+          const auto it = voxel_ids.find(key);
+          if (it != voxel_ids.end()) v = &voxels[it->second];
+        }
+        if (seen[i]) {
+          const uint32_t raw[3] = {rgb[i] >> 16 & 255, rgb[i] >> 8 & 255, rgb[i] & 255};
+          double c[3];
+          for (int k = 0; k < 3; ++k) c[k] = std::min(255.0, double{gains[f][k]} * raw[k]);
+          rgb[i] = packRgb(std::lround(c[0]), std::lround(c[1]), std::lround(c[2]));
+          if (v) {
+            const double lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+            ++v->n;
+            v->lum += lum;
+            v->lum2 += lum * lum;
+          }
+          if (std::min({raw[0], raw[1], raw[2]}) < kBurnt) {
+            ++out.rgb_points_seen;
+            continue;
+          }
+        }
+        if (!v || !(v->w > 0.0f)) continue;
+        rgb[i] = packRgb(
+          std::lround(std::min(255.0f, v->sum[0] / v->w)),
+          std::lround(std::min(255.0f, v->sum[1] / v->w)),
+          std::lround(std::min(255.0f, v->sum[2] / v->w)));
         ++out.rgb_points_filled;
       }
       double spread = 0.0;
-      size_t voxels = 0;
-      for (const auto & [key, v] : voxel_colours) {
+      size_t spread_voxels = 0;
+      for (const auto & v : voxels) {
         if (v.n < 2) continue;
         const double mean = v.lum / v.n;
         spread += std::sqrt(std::max(0.0, v.lum2 / v.n - mean * mean));
-        ++voxels;
+        ++spread_voxels;
       }
-      out.rgb_color_std = voxels > 0 ? spread / static_cast<double>(voxels) : 0.0;
-      voxel_colours.clear();
+      out.rgb_color_std = spread_voxels > 0 ? spread / static_cast<double>(spread_voxels) : 0.0;
+      voxel_ids.clear();
       saveRgbPcd(tmpPath(dir, kMapRgbFile), map, rgb);
       rgb_ready = true;
     } catch (const std::bad_alloc &) {

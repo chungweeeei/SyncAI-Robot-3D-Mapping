@@ -456,7 +456,8 @@ TEST_F(MapCleanTest, WhatThePathNeverReachedStays)
 // keyframes' own origin, with a frame per keyframe whose left half is red and right half blue
 // (light ones: a saturated blue is as dark as a lens barrel, which the colouring leaves out):
 // what is left of the path (y above kPathY) is red, what is right of it blue.
-void saveFrames(const fs::path & dir, size_t keyframes, bool broken = false)
+// With dim, every other frame at half the exposure.
+void saveFrames(const fs::path & dir, size_t keyframes, bool broken = false, bool dim = false)
 {
   CameraRecord camera;
   camera.model = "equidistant";
@@ -471,12 +472,15 @@ void saveFrames(const fs::path & dir, size_t keyframes, bool broken = false)
   std::vector<uint8_t> jpeg;
   ASSERT_TRUE(cv::imencode(".jpg", picture, jpeg));
   if (broken) jpeg.assign(64, 0x42);
+  std::vector<uint8_t> dark;
+  ASSERT_TRUE(cv::imencode(".jpg", picture * 0.5, dark));
 
   fs::create_directories(dir / kImagesDir);
   std::map<size_t, double> frame_dt;
   for (size_t i = 0; i < keyframes; ++i) {
+    const auto & b = dim && i % 2 ? dark : jpeg;
     std::ofstream(dir / kImagesDir / imageName(i), std::ios::binary)
-      .write(reinterpret_cast<const char *>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+      .write(reinterpret_cast<const char *>(b.data()), static_cast<std::streamsize>(b.size()));
     frame_dt[i] = 0.0;
   }
   writeImagesJson(dir, camera, frame_dt);
@@ -525,6 +529,21 @@ TEST_F(MapCleanTest, TheMapIsColouredFromTheKeyframesFrames)
   EXPECT_GT(red, 100u);
   EXPECT_GT(blue, 100u);
   EXPECT_GT(grey, 100u);
+}
+
+// The camera's exposure changes along a run: the frames are levelled against each other, or a
+// wall two of them saw would be two colours.
+TEST_F(MapCleanTest, FramesOfAnotherExposureAreLevelled)
+{
+  save({wholeRoom(10, false)});
+  saveFrames(m_dir, 10, false, true);
+  const Outcome o = clean();
+  EXPECT_TRUE(o.m.rgb_written) << o.m.rgb_error;
+  // Unlevelled, a voxel's points are half at 118 and half at 59: a spread near 30.
+  EXPECT_LT(o.m.rgb_color_std, 10.0);
+  EXPECT_LT(o.m.rgb_gain_min, 0.85);
+  EXPECT_GT(o.m.rgb_gain_max, 1.2);
+  EXPECT_NEAR(o.m.rgb_gain_max / o.m.rgb_gain_min, 2.0, 0.3);
 }
 
 // Colour is given up, never the clean: the map is cleaned as without frames, and a coloured copy

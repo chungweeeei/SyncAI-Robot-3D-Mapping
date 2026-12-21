@@ -236,8 +236,11 @@ struct Measurements
   // Share of the frame that colours nothing: what moves with the camera (lens
   // barrel, the robot's own body), found in the frames. 0 = none.
   double rgb_image_masked = 0.0;
-  size_t rgb_points_seen = 0;    // kept points their own keyframe's frame shows
+  size_t rgb_points_seen = 0;    // kept points coloured by their own keyframe's frame
   size_t rgb_points_filled = 0;  // the others that took their voxel's colour (the rest: grey)
+  // The least and the most a frame was brightened to agree with the frames
+  // that saw the same places (1 = as the camera exposed it).
+  double rgb_gain_min = 0.0, rgb_gain_max = 0.0;
   // Mean over the voxels of the spread (standard deviation, 0-255) of the
   // brightness their points were given: lowest when the frames are taken at
   // their keyframes' own moment, so image_latency_sec is tuned by it.
@@ -257,7 +260,7 @@ struct MeasurementField
     std::string Measurements::*>
     member;
 };
-inline const std::array<MeasurementField, 28> kMeasurementFields = {{
+inline const std::array<MeasurementField, 30> kMeasurementFields = {{
   {"keyframes", &Measurements::keyframes},
   {"skipped_patches", &Measurements::skipped_patches},
   {"points", &Measurements::points},
@@ -283,6 +286,8 @@ inline const std::array<MeasurementField, 28> kMeasurementFields = {{
   {"rgb_image_masked", &Measurements::rgb_image_masked},
   {"rgb_points_seen", &Measurements::rgb_points_seen},
   {"rgb_points_filled", &Measurements::rgb_points_filled},
+  {"rgb_gain_min", &Measurements::rgb_gain_min},
+  {"rgb_gain_max", &Measurements::rgb_gain_max},
   {"rgb_color_std", &Measurements::rgb_color_std},
   {"rgb_error", &Measurements::rgb_error},
   {"elapsed_s", &Measurements::elapsed_s},

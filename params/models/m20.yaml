@@ -24,3 +24,8 @@
     # so that what the planner would call blocked where the robot walked goes.
     # The robot passed there, so whatever stood that low was not there then.
     map_clean_track_clear_height: 0.8
+
+    # The RTSP cameras' frames reach their stamp this long after exposure, s:
+    # image flow against lio_odom's yaw rate turning in place, robot m20_103,
+    # 2026-12: front 0.040 (0.042 / 0.038 per half), rear 0.038, r ~0.96.
+    image_latency_sec: 0.04
