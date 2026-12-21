@@ -1,8 +1,10 @@
 #pragma once
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "syncai_mapping/pgos/keyframe_images.h"
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 
 namespace syncai_mapping
@@ -14,9 +16,10 @@ namespace syncai_mapping
  * (clean_map has rewritten it without the people the patches still hold, and it has no scan
  * origins); the patches are the map.
  *
- * A keyframe comes back with its global pose and its body cloud only. Its LIO pose, stamp and
- * path length were never saved and stay at their defaults: PoseGraphOptimizer::loadPrior() holds
- * such keyframes as constants and never reads those fields.
+ * A keyframe comes back with its global pose, its body cloud and its camera frame, if it was
+ * saved with one. Its LIO pose, stamp and path length were never saved and stay at their
+ * defaults: PoseGraphOptimizer::loadPrior() holds such keyframes as constants and never reads
+ * those fields.
  */
 struct SavedMap
 {
@@ -24,7 +27,11 @@ struct SavedMap
   // First keyframe of each mapping run, ascending, the first 0: sessions.json, or {0} without
   // one.
   std::vector<size_t> session_starts;
-  // Not empty when sessions.json was there and unusable (the map then loads as one session).
+  // The camera the keyframes' frames were taken with (images.json); none for a map without
+  // frames, and then no keyframe has an image.
+  std::optional<CameraRecord> camera;
+  // Not empty when sessions.json was there and unusable (the map then loads as one session), or
+  // images.json was (the map then loads without its camera frames).
   std::string warning;
 };
 

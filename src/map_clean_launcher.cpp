@@ -103,6 +103,9 @@ void MapCleanLauncher::removeOutputs(const std::filesystem::path & dir)
   std::filesystem::remove(dir / dr::kOctomapFile, ec);
   std::filesystem::remove(dr::tmpPath(dir, dr::kOctomapFile), ec);
   std::filesystem::remove(dir / dr::edits::kRawOctomapFile, ec);
+  // And the coloured copy of the previous run's map.pcd.
+  std::filesystem::remove(dir / dr::kMapRgbFile, ec);
+  std::filesystem::remove(dr::tmpPath(dir, dr::kMapRgbFile), ec);
   // The sidecar's per-process `map_clean.recipe.json.<pid>.tmp`.
   const std::string prefix = std::string(dr::recipe::kSidecarFile) + ".";
   for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {

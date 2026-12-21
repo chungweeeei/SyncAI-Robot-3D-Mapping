@@ -3,7 +3,10 @@
 #include <pcl/io/pcd_io.h>
 
 #include <fstream>
+#include <iterator>
 #include <locale>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -67,6 +70,28 @@ SavedMap readSavedMap(const fs::path & dir)
     if (!readSessions(sessions_path, map.key_poses.size(), map.session_starts, why))
       map.warning =
         std::string(kSessionsFile) + " ignored (" + why + "); the map is read as one run";
+  }
+
+  const fs::path images_path = dir / kImagesFile;
+  if (fs::exists(images_path, ec)) {
+    CameraRecord camera;
+    std::map<size_t, double> frame_dt;
+    std::string why;
+    if (!readImagesJson(images_path, map.key_poses.size(), camera, frame_dt, why)) {
+      if (!map.warning.empty()) map.warning += "; ";
+      map.warning += std::string(kImagesFile) + " ignored (" + why +
+                     "); the map is read without its camera frames";
+      return map;
+    }
+    map.camera = camera;
+    for (const auto & [i, dt] : frame_dt) {
+      // A frame that is gone only leaves its keyframe without one, as it was saved for others.
+      std::ifstream in(dir / kImagesDir / imageName(i), std::ios::binary);
+      std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(in), {}};
+      if (bytes.empty()) continue;
+      map.key_poses[i].image = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+      map.key_poses[i].image_dt = dt;
+    }
   }
   return map;
 }

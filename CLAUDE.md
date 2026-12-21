@@ -23,7 +23,10 @@ there. Three executables:
   `map_clean_floor_fill_radius` of the path are closed) for the 3D global paths of `syncai_global_planner`'s `Octo3D`. Its outputs
   are `map.pcd`, `octomap.bt` and `map_clean.recipe.json`; the 2D map is made from `map.pcd`
   downstream, so the tree must never fail the clean (out of memory drops it, `map.pcd` still
-  goes).
+  goes). For a map saved with camera frames (`images/` + `images.json`, which `pgo_node` keeps
+  one of per keyframe when `image_topic` is set; `pgos/keyframe_images.*`) the map pass also
+  writes `map_rgb.pcd`, `map.pcd`'s points coloured (`dynamic_removal/colorize.*`, the only
+  place OpenCV is used), under the same rule: colour never fails the clean.
   **A cleaning parameter is one field of `dynamic_removal::Params` and one row of `kParamFields`**
   (`dynamic_removal/remover.hpp`): the ROS parameter `map_clean_<key>`, the `--<key>` option, the
   command line `pgo_node` spawns the clean with and the sidecar's `params` all come from that
@@ -88,9 +91,10 @@ docker exec syncai-robot-3d-mapping bash -lc 'cd /workspace && colcon test --pac
   Workspace image (system Eigen, no march-native, TBB on, shared). Keep them in step with the
   Workspace: a GTSAM built with its bundled Eigen or `-march=native` causes Eigen-alignment crashes
   when mixed with PCL. It has no `<depend>` in `package.xml` on purpose.
-- PCL, Eigen, OctoMap and nlohmann/json come from apt (`ros-humble-pcl-ros`, `libeigen3-dev`,
-  `ros-humble-octomap`, `nlohmann-json3-dev`). All JSON this package writes (the
-  `map_cloud_file` notice, `map_clean.recipe.json`, `sessions.json`) goes through
+- PCL, Eigen, OctoMap, nlohmann/json and OpenCV come from apt (`ros-humble-pcl-ros`,
+  `libeigen3-dev`, `ros-humble-octomap`, `nlohmann-json3-dev`, `libopencv-dev`; of OpenCV only
+  `core` + `imgcodecs`, to decode a keyframe's JPEG). All JSON this package writes (the
+  `map_cloud_file` notice, `map_clean.recipe.json`, `sessions.json`, `images.json`) goes through
   `nlohmann::ordered_json`; do not hand-format JSON again.
 - `syncai_common` and `small_gicp` are colcon packages from `dependencies.repos`; keep those pins in
   step with the Workspace's `dependencies.repos` / `third-party.repos`.

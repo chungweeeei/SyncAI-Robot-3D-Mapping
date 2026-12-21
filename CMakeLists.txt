@@ -50,6 +50,8 @@ find_package(small_gicp REQUIRED)
 # (ros-humble-octomap): a source checkout would also build octovis and
 # dynamicEDT3D.
 find_package(octomap REQUIRED)
+# clean_map's map_rgb.pcd: decoding the camera frames saved with the keyframes.
+find_package(OpenCV REQUIRED COMPONENTS core imgcodecs imgproc)
 # The map_cloud_file notice, map_clean.recipe.json and sessions.json.
 # Header-only, from apt.
 find_package(nlohmann_json 3.2.0 REQUIRED)
@@ -76,23 +78,28 @@ target_include_directories(dynamic_removal_recipe PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(dynamic_removal_recipe PRIVATE nlohmann_json::nlohmann_json)
 
-# sessions.json, where each mapping run begins in poses.txt. Its own library
-# because both sides of a save read it: pgos (resume_mapping) and the cleaner,
-# which must not link the pose graph.
-add_library(map_sessions STATIC src/pgos/sessions.cpp)
+# sessions.json, where each mapping run begins in poses.txt, and images.json,
+# the camera frames kept with the keyframes. Their own library because both
+# sides of a save read them: pgos (resume_mapping) and the cleaner, which must
+# not link the pose graph.
+add_library(map_sessions STATIC src/pgos/sessions.cpp src/pgos/keyframe_images.cpp)
 target_include_directories(map_sessions PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(map_sessions PRIVATE nlohmann_json::nlohmann_json)
 
-add_library(dynamic_removal STATIC src/dynamic_removal/remover.cpp)
+add_library(dynamic_removal STATIC
+  src/dynamic_removal/colorize.cpp
+  src/dynamic_removal/remover.cpp)
 target_include_directories(dynamic_removal PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
   ${OCTOMAP_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIR}
-  ${PCL_INCLUDE_DIRS})
-target_link_libraries(dynamic_removal PUBLIC ${OCTOMAP_LIBRARIES} ${PCL_LIBRARIES} map_sessions)
+  ${PCL_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(dynamic_removal PUBLIC
+  ${OCTOMAP_LIBRARIES} ${PCL_LIBRARIES} ${OpenCV_LIBS} map_sessions)
 
 add_executable(clean_map src/apps/clean_map.cpp)
 target_link_libraries(clean_map dynamic_removal dynamic_removal_recipe)
@@ -222,6 +229,12 @@ if(BUILD_TESTING)
   # Spawns /bin/sh children and reaps them.
   ament_add_gtest(test_map_clean_launcher test/test_map_clean_launcher.cpp)
   target_link_libraries(test_map_clean_launcher map_clean_launcher)
+  # images.json, and which camera frame a keyframe takes.
+  ament_add_gtest(test_keyframe_images test/test_keyframe_images.cpp)
+  target_link_libraries(test_keyframe_images map_sessions)
+  # The camera models clean_map colours the map through.
+  ament_add_gtest(test_colorize test/test_colorize.cpp)
+  target_link_libraries(test_colorize dynamic_removal)
   ament_add_gtest(test_recipe test/test_recipe.cpp)
   target_link_libraries(test_recipe dynamic_removal_recipe nlohmann_json::nlohmann_json)
 endif()

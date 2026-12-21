@@ -46,7 +46,10 @@ SyncAI-Robot-Workspace deployment.
 | `/<robot_id>/pointlio/body_cloud_dense` | `sensor_msgs/PointCloud2` | the keyframe scan, body frame (x / y / z / intensity) |
 | `/<robot_id>/pointlio/lio_odom` | `nav_msgs/Odometry` | the keyframe pose in `<robot_id>/pointlio_odom` |
 
-These names, the LIO reset client `/<robot_id>/pointlio/reset` and the frames are **not
+| `/<robot_id>/<image_topic>` | `sensor_msgs/CompressedImage` | optional: the camera frame each keyframe keeps (see A coloured map) |
+| `/<robot_id>/<camera_info_topic>` | `sensor_msgs/CameraInfo`, latched | optional: that camera's model, read once |
+
+The first two names, the LIO reset client `/<robot_id>/pointlio/reset` and the frames are **not
 parameters**. The node derives them from its own namespace (`/<robot_id>/pgo`), so it must run
 there. It logs the resolved names at startup.
 
@@ -113,7 +116,10 @@ written. The choice is recorded as the sidecar's `params.octomap`. The node writ
 | `patches/<i>.pcd` | (with `save_patches`) one body-frame cloud per keyframe |
 | `poses.txt` | (with `save_patches`) `<i>.pcd tx ty tz qw qx qy qz` per keyframe |
 | `sessions.json` | (with `save_patches`, a resumed run only) where each mapping run begins in `poses.txt`: `{"version": 1, "sessions": [{"first": 0, "count": 812}, {"first": 812, "count": 240}]}`. A save of a single run writes none and removes a stale one. Read back by `resume_mapping` and by the clean |
+| `images/<i>.jpg`, `images.json` | (with `save_patches`, a run with a camera only) the camera frame of keyframe `i`, the bytes as received, and the camera they came from (see A coloured map). A save removes the previous ones first |
 | `map_clean.recipe.json` | (with `save_patches` and `map_clean_enabled`) the cleaning status |
+| `map_rgb.pcd` | written later by `clean_map`, for a map with `images.json`: `map.pcd`'s points with a colour each; a save deletes the previous one first |
+| `mesh/` | not written: a mesh made from this map by another tool; a save deletes it, since it is of the map that was there |
 | `octomap.bt` | written later by `clean_map` (with `map_clean_octomap`); a save deletes the previous one first |
 | `octomap_edits.json` | not written: the ground patches the console's editor saved (see Ground patches); a save leaves it |
 | `octomap.raw.bt` | not written: `apply_octomap_edits`'s copy of the tree before patching; a save or a new tree deletes it |
@@ -228,7 +234,8 @@ many **passed through** it (M), and rewrites `map.pcd` without two classes of po
 `finished_at`, the `params` used and, on `ok`, the `measurements`; `octomap_written` says whether
 `octomap.bt` came with it (`octomap_error` says why not), `sessions` how many mapping runs the
 clean told apart, `session_kept_voxels` how many voxels a later run kept and
-`track_cleared_voxels` how many the path rule removed. A hard kill leaves it at
+`track_cleared_voxels` how many the path rule removed, the `rgb_*` ones what became of the
+colour (see A coloured map). A hard kill leaves it at
 `converting` with the raw map. **A 2D map made while it says `converting` came from the raw map**;
 redo it once it reads `ok`.
 
@@ -268,6 +275,63 @@ ros2 run syncai_mapping clean_map map/<name> --octomap 1                        
 # exit 0 ok · 1 usage · 2 no poses.txt / readable patch · 3 failed · 4 interrupted
 cat map/<name>/map_clean.recipe.json
 ```
+
+### A coloured map
+
+With a camera (`image_topic` set, the G23's model file), a map also gets `map_rgb.pcd`: the
+points of `map.pcd`, the same ones in the same order, as `x y z rgb` (PCL's `PointXYZRGB`).
+`map.pcd` and `octomap.bt` are what they were; nothing that navigates reads the colour.
+
+- **`pgo_node` keeps one camera frame per keyframe.** A keyframe is one scan, motion-compensated
+  to its own stamp, so a frame taken at that stamp shows its points where the camera's mount
+  puts them: no pose is interpolated. The node holds the last 3 s of frames while mapping and
+  gives each keyframe the one nearest `stamp + image_latency_sec`, if within `image_max_dt_sec`;
+  that frame often arrives after the keyframe was made, so the choice is made a tick later, or
+  at the save. Frames are held as the JPEG bytes received (about 150 KB a keyframe, in RAM
+  until the save) and written unchanged.
+- **`images.json`** is the camera as it was at the save: `camera_info`'s model and the mount
+  from TF (`<robot_id>/<camera_body_frame>` → `camera_info`'s frame), so a later URDF or
+  calibration change does not move an old map's colours. `dt` is frame stamp − keyframe stamp,
+  `latency` already taken off. No map name, no absolute path.
+
+  ```json
+  {"version": 1,
+   "camera": {"model": "equidistant", "width": 1280, "height": 720, "k": [9], "d": [4],
+              "t_body_camera": {"xyz": [3], "quat_xyzw": [4]}},
+   "latency": 0.0,
+   "frames": {"0": {"dt": 0.010}, "1": {"dt": 0.007}}}
+  ```
+- **`clean_map` colours in its map pass.** Each kept point is projected into its own keyframe's
+  frame (`equidistant`, `plumb_bob` or `rational_polynomial`; another model is refused with the
+  reason) and takes that pixel. A point is not coloured from behind the camera, past the angle
+  where a fisheye's polynomial folds back, or from a pixel that **moves with the camera** — the
+  lens barrel round a fisheye's image circle, the robot's own body in view (the M20's front
+  camera sees its own nose). Over some 50 of the map's own frames the clean masks the pixels
+  whose brightness spreads less than 12 (of 255; the body) or that are darker than 40 in most
+  of them (the barrel, whose edge flares), grown 20 px (`rgb_image_masked`, the share of the
+  frame; no mask when it would be over half, a robot that hardly moved). A lidar sees all round
+  and the camera forward only, so most points are seen by no frame: such a point takes the mean colour of its
+  0.1 m voxel, or, where no point of the voxel was seen, grey from its intensity.
+- **Colour never fails the clean.** No `images.json`, an unreadable one, a camera model it does
+  not know, out of memory: `map.pcd` and `octomap.bt` are written as always, and the sidecar's
+  `rgb_error` says why there is no `map_rgb.pcd`. A keyframe whose JPEG is missing or broken
+  costs only its own points' colour.
+- **The sidecar's `measurements`** say what happened: `rgb_written`, `rgb_keyframes` (frames
+  read), `rgb_points_seen` / `rgb_points_filled` (coloured from a frame / from their voxel; the
+  rest are grey), `rgb_image_masked` (share of the frame never used, 0 = none) and `rgb_color_std`,
+  the mean over voxels of the spread of brightness among the points seen in one voxel — lower is
+  frames that agree, which is what `image_latency_sec` is set by.
+- **`resume_mapping` carries the saved frames on** only when the camera now is the camera then
+  (model, size, `k`, `d`, mount); otherwise the new map is saved without the old run's frames,
+  with a warning naming what differs. The save says how many keyframes kept a frame.
+
+`image_latency_sec` was measured on robot01's lobby run (2026-12, 145 keyframes, camera at 30 Hz
+beside a 10 Hz lidar): re-picking every keyframe's frame at a shifted time and re-cleaning gave
+`rgb_color_std` 23.9 at −90 ms, 22.6 at −57, 20.8 at −23, **19.5 at +10** (what `0.0` picks),
+21.4 at +43, 22.9 at +77, 23.8 at +110: the minimum sits within a frame of zero, so it stays 0.
+
+Not compensated: the robot's motion over `dt` (≤ 50 ms), and the camera's own exposure. The
+mount is the URDF's; a robot whose camera sits off it is coloured off by that much.
 
 ### Ground patches
 
@@ -422,12 +486,14 @@ trip and `test/test_last_pose_file.cpp` the localizer's file.
 
 ### Threading
 
-`src/apps/pgo_node.cpp` runs a 3-thread `MultiThreadedExecutor`:
+`src/apps/pgo_node.cpp` runs a `MultiThreadedExecutor`:
 
 - the default group: the timer, both subscriptions, the status timer and `save_maps`, serialised;
 - a second group: `start_mapping`, `resume_mapping` and `reset_mapping`, which block on the
   `ResetLIO` call (the resume also on its load, scans and alignment);
-- a third group: the `ResetLIO` client, so its response arrives while the caller waits.
+- a third group: the `ResetLIO` client, so its response arrives while the caller waits;
+- one more for the camera frames and `camera_info`, so that a frame is not dropped behind a
+  timer tick's optimisation (the frames' buffer has its own mutex).
 
 `m_pgo_mutex` guards the pose graph; the timer and `save_maps` hold it for their whole body,
 start, resume and reset only around the pause and the rebuild (never while waiting on pointlio).
@@ -499,6 +565,11 @@ same model.
 | `resume_loop_z_sigma_m` | `0.0` | m, world-z sigma of a loop against a saved keyframe; `<= 0` = off (planar only) |
 | `map_cloud_resolution` | `0.2` | m, voxel size of the published map |
 | `map_cloud_pub_period` | `3.0` | s, minimum gap between map publishes |
+| `image_topic` | `""`; `image_raw/compressed` G23 (model file) | **string**, under `/<robot_id>`: the camera whose frames colour the map. `""` = none: no `images/`, no `map_rgb.pcd` |
+| `camera_info_topic` | `camera_info` | **string**, under `/<robot_id>` |
+| `camera_body_frame` | `""`; `lidar_top_imu` G23 (model file) | **string**, the URDF link Point-LIO's body frame is, without the `robot_id`; the camera's mount is read from TF against it. Empty with `image_topic` set = an error at startup and no frames |
+| `image_latency_sec` | `0.0` | s from a frame's exposure to its stamp (see A coloured map for how it was measured) |
+| `image_max_dt_sec` | `0.05` | s, a keyframe takes the nearest frame within this, else none |
 | `map_clean_enabled` | `true` | spawn `clean_map` after a save with patches |
 | `map_clean_voxel_size` | `0.1` | m |
 | `map_clean_max_range` / `map_clean_min_range` | `20.0` / none: `0.5` G23, `0.5` M20 (model file) | m, judging range / robot-body cut-off. Points outside are not judged and stay in `map.pcd`. `max_range` is not the lidar's range; keep it below it |

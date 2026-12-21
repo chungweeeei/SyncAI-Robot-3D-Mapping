@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <vector>
 
+#include "syncai_mapping/pgos/keyframe_images.h"
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/sessions.h"
 
@@ -43,12 +44,18 @@ void writeMergedMapPcd(
  * keyframe is left out, and a map of one run has NO sessions.json: a stale one from an earlier
  * save into `dir` is removed, so the file always describes the poses.txt beside it.
  *
- * Does not remove an existing `patches/`: the caller does, because it also has a running clean
- * to stop first. Throws (pcl::IOException, std::runtime_error) on any failure, with what was
- * written so far left in place.
+ * With `camera`, also every keyframe's camera frame (KeyPoseWithCloud::image) and the camera it
+ * came from, which clean_map colours map_rgb.pcd from (keyframe_images.h):
+ *
+ *   images/<i>.jpg    keyframe i's frame, the bytes as received; none for a keyframe without one
+ *   images.json       the camera, and each frame's time against its keyframe's
+ *
+ * Does not remove an existing `patches/` or `images/`: the caller does, because it also has a
+ * running clean to stop first. Throws (pcl::IOException, std::runtime_error) on any failure,
+ * with what was written so far left in place.
  */
 void writeKeyframes(
   const std::filesystem::path & dir, const std::vector<KeyPoseWithCloud> & key_poses,
-  const std::vector<size_t> & session_starts);
+  const std::vector<size_t> & session_starts, const CameraRecord * camera = nullptr);
 
 }  // namespace syncai_mapping

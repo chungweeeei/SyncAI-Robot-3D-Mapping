@@ -122,6 +122,18 @@
     # true: map from launch without pgo/start_mapping (bag replays only).
     start_on_launch: false
 
+    # ---- Camera frames for the coloured map (README, "A coloured map") ----
+    # The camera's compressed image topic, under /<robot_id>. "" = no camera:
+    # a map is saved without images/ and gets no map_rgb.pcd. A model with a
+    # camera names it, and camera_body_frame, in its params/models file.
+    image_topic: ""
+    camera_info_topic: "camera_info"   # under /<robot_id>, latched
+    # The URDF link the keyframes' body frame (Point-LIO's) is, without the
+    # robot_id: the camera's mount is read from TF against it.
+    camera_body_frame: ""
+    image_latency_sec: 0.0             # s from a frame's exposure to its stamp
+    image_max_dt_sec: 0.05             # s, a keyframe takes the nearest frame within this
+
     # ---- Post-save cleaning (README, "Cleaning map.pcd") ----
     map_clean_enabled: true
     map_clean_voxel_size: 0.1          # voxel edge, m

@@ -15,13 +15,17 @@
 #include <cstdint>
 #include <fstream>
 #include <limits>
+#include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <system_error>
 #include <unordered_map>
 #include <vector>
 
+#include "syncai_mapping/dynamic_removal/colorize.hpp"
 #include "syncai_mapping/dynamic_removal/edits.hpp"
+#include "syncai_mapping/pgos/keyframe_images.h"
 #include "syncai_mapping/pgos/sessions.h"
 
 namespace syncai_mapping::dynamic_removal
@@ -306,6 +310,46 @@ void savePcd(const fs::path & tmp, const pcl::PointCloud<pcl::PointXYZI> & cloud
   }
 }
 
+uint32_t packRgb(uint32_t r, uint32_t g, uint32_t b)
+{
+  return r << 16 | g << 8 | b;  // pcl::PointXYZRGB's
+}
+
+// map.pcd's points with a colour each, as PCL writes a pcl::PointXYZRGB
+// cloud. Streamed: that cloud would be a second copy of the map in memory.
+void saveRgbPcd(
+  const fs::path & tmp, const pcl::PointCloud<pcl::PointXYZI> & map,
+  const std::vector<uint32_t> & rgb)
+{
+  pcl::PointCloud<pcl::PointXYZRGB> shape;
+  shape.width = static_cast<uint32_t>(map.size());
+  shape.height = 1;
+  const std::string header =
+    pcl::PCDWriter::generateHeader<pcl::PointXYZRGB>(shape, static_cast<int>(map.size())) +
+    "DATA binary\n";
+  std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+  out.write(header.data(), static_cast<std::streamsize>(header.size()));
+  // The fields packed, no padding, as a binary PCD holds them.
+  struct Packed
+  {
+    float x, y, z;
+    uint32_t rgb;
+  };
+  std::vector<Packed> chunk;
+  chunk.reserve(1 << 16);
+  for (size_t i = 0; i < map.size(); ++i) {
+    chunk.push_back({map[i].x, map[i].y, map[i].z, rgb[i]});
+    if (chunk.size() == chunk.capacity() || i + 1 == map.size()) {
+      out.write(
+        reinterpret_cast<const char *>(chunk.data()),
+        static_cast<std::streamsize>(chunk.size() * sizeof(Packed)));
+      chunk.clear();
+    }
+  }
+  out.close();
+  if (!out) throw std::runtime_error(std::string("cannot write ") + kMapRgbFile);
+}
+
 // Floor inferred where the lidar sampled it too thinly (floor_fill_radius):
 // gaps in the hit floor closed, per column, at the height of the floor next
 // to them. A column takes a floor voxel only if
@@ -554,6 +598,145 @@ struct Clean
     std::error_code ec;
     fs::remove(tmpPath(dir, kOctomapFile), ec);
     out.octomap_error = why;
+  }
+
+  // ---- Colour: map_rgb.pcd, for a save with camera frames (images.json) ----
+  //
+  // A colour per point map.pcd keeps, made in the map pass from the frame
+  // saved with the point's own keyframe. Given up like the tree, never the
+  // clean: out.rgb_error says why.
+  std::unique_ptr<Colorizer> colour;
+  std::map<size_t, double> frames;  // the keyframes saved with a frame
+  std::vector<uint32_t> rgb;        // per kept point, packRgb()
+  std::vector<bool> seen;           // whether its own keyframe's frame shows it
+  struct VoxelColour
+  {
+    uint32_t r = 0, g = 0, b = 0, n = 0;
+    double lum = 0.0, lum2 = 0.0;  // brightness and its square, summed
+  };
+  std::unordered_map<octomap::OcTreeKey, VoxelColour, octomap::OcTreeKey::KeyHash> voxel_colours;
+  bool rgb_ready = false;  // map_rgb.pcd.tmp is written
+
+  void dropColour(const std::string & why)
+  {
+    colour.reset();
+    std::vector<uint32_t>().swap(rgb);
+    std::vector<bool>().swap(seen);
+    voxel_colours.clear();
+    rgb_ready = false;
+    std::error_code ec;
+    fs::remove(tmpPath(dir, kMapRgbFile), ec);
+    out.rgb_error = why;
+  }
+
+  void openColour()
+  {
+    std::error_code ec;
+    if (!fs::exists(dir / kImagesFile, ec)) return;  // saved without a camera
+    try {
+      CameraRecord camera;
+      std::string why;
+      if (!readImagesJson(dir / kImagesFile, poses.size(), camera, frames, why)) {
+        throw std::runtime_error(std::string(kImagesFile) + " cannot be used (" + why + ")");
+      }
+      colour = std::make_unique<Colorizer>(camera);
+      // Some 50 frames from all along the run say what moves with the camera.
+      std::vector<fs::path> spread;
+      const size_t every = std::max<size_t>(1, frames.size() / 50);
+      size_t n = 0;
+      for (const auto & [index, dt] : frames) {
+        if (n++ % every == 0) spread.push_back(dir / kImagesDir / imageName(index));
+      }
+      out.rgb_image_masked = colour->findStillMask(spread);
+      // Once, as the map: push_back below then never allocates.
+      rgb.reserve(patch_points);
+      seen.reserve(patch_points);
+    } catch (const std::bad_alloc &) {
+      dropColour("out of memory colouring the map");
+    } catch (const std::exception & e) {
+      dropColour(e.what());
+    }
+  }
+
+  // Keyframe p's frame, when it was saved with one: patch "<i>.pcd", frame
+  // "<i>.jpg". By the name, not the row: readPoses skips a row it cannot parse.
+  bool loadFrame(const PoseLine & p)
+  {
+    try {
+      const size_t index = std::stoull(fs::path(p.name).stem().string());
+      if (!frames.count(index) || !colour->load(dir / kImagesDir / imageName(index))) return false;
+    } catch (const std::exception &) {
+      return false;
+    }
+    ++out.rgb_keyframes;
+    return true;
+  }
+
+  // The colour of one kept point, in the order map.pcd holds them.
+  void colourPoint(
+    bool frame, const Eigen::Vector3d & body, float intensity, const octomap::OcTreeKey * key)
+  {
+    std::array<uint8_t, 3> c;
+    const bool shown = frame && colour->sample(body, c);
+    if (shown) {
+      ++out.rgb_points_seen;
+      if (key) {
+        try {
+          VoxelColour & v = voxel_colours[*key];
+          const double lum = 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+          v.r += c[0];
+          v.g += c[1];
+          v.b += c[2];
+          ++v.n;
+          v.lum += lum;
+          v.lum2 += lum * lum;
+        } catch (const std::bad_alloc &) {
+          dropColour("out of memory colouring the map");
+          return;
+        }
+      }
+    } else {
+      // Until fillColour(): the lidar's intensity as grey.
+      c.fill(static_cast<uint8_t>(std::clamp(intensity, 0.0f, 255.0f)));
+    }
+    rgb.push_back(packRgb(c[0], c[1], c[2]));
+    seen.push_back(shown);
+  }
+
+  // A point no frame shows takes its voxel's mean colour, when another
+  // keyframe's frame gave that voxel one; then the file.
+  void finishColour(const pcl::PointCloud<pcl::PointXYZI> & map)
+  {
+    if (!colour) return;
+    try {
+      if (out.rgb_keyframes == 0) throw std::runtime_error("no keyframe's camera frame was read");
+      for (size_t i = 0; i < map.size(); ++i) {
+        if (seen[i]) continue;
+        octomap::OcTreeKey key;
+        if (!tree.coordToKeyChecked(map[i].x, map[i].y, map[i].z, key)) continue;
+        const auto it = voxel_colours.find(key);
+        if (it == voxel_colours.end()) continue;
+        const VoxelColour & v = it->second;
+        rgb[i] = packRgb(v.r / v.n, v.g / v.n, v.b / v.n);
+        ++out.rgb_points_filled;
+      }
+      double spread = 0.0;
+      size_t voxels = 0;
+      for (const auto & [key, v] : voxel_colours) {
+        if (v.n < 2) continue;
+        const double mean = v.lum / v.n;
+        spread += std::sqrt(std::max(0.0, v.lum2 / v.n - mean * mean));
+        ++voxels;
+      }
+      out.rgb_color_std = voxels > 0 ? spread / static_cast<double>(voxels) : 0.0;
+      voxel_colours.clear();
+      saveRgbPcd(tmpPath(dir, kMapRgbFile), map, rgb);
+      rgb_ready = true;
+    } catch (const std::bad_alloc &) {
+      dropColour("out of memory colouring the map");
+    } catch (const std::exception & e) {
+      dropColour(e.what());
+    }
   }
 
   void readInput()
@@ -901,19 +1084,23 @@ struct Clean
     // Once: grown a keyframe at a time, the map was copied whole for each.
     pcl::PointCloud<pcl::PointXYZI> map;
     map.reserve(patch_points);
+    openColour();
     size_t done = 0;
     for (const auto & p : poses) {
       pcl::PointCloud<pcl::PointXYZI> cloud, world;
       Eigen::Quaterniond q;
       Eigen::Vector3d t;
       if (loadPatch(dir, p, cloud, q, t)) {
+        const bool frame = colour && loadFrame(p);
         pcl::transformPointCloud(cloud, world, t, q);
         for (size_t i = 0; i < cloud.size(); ++i) {
           // Pass 1's double arithmetic, so a point lands in its counted voxel.
           const auto & b = cloud[i];
-          const Eigen::Vector3d w = q * Eigen::Vector3d(b.x, b.y, b.z) + t;
+          const Eigen::Vector3d body(b.x, b.y, b.z);
+          const Eigen::Vector3d w = q * body + t;
           octomap::OcTreeKey key;
-          if (tree.coordToKeyChecked(w.x(), w.y(), w.z(), key)) {
+          const bool keyed = tree.coordToKeyChecked(w.x(), w.y(), w.z(), key);
+          if (keyed) {
             auto it = counts.find(key);
             if (it != counts.end() && it->second.removed) {
               ++out.map_points_removed;
@@ -921,6 +1108,7 @@ struct Clean
             }
           }
           map.push_back(world[i]);
+          if (colour) colourPoint(frame, body, b.intensity, keyed ? &key : nullptr);
         }
       }
       if (progress && !progress("map", ++done, poses.size())) return false;
@@ -929,6 +1117,7 @@ struct Clean
     if (map.empty()) throw std::runtime_error("cleaned map.pcd would be empty");
     if (progress && !progress("write", 0, 0)) return false;
     savePcd(tmpPath(dir, kMapFile), map);
+    finishColour(map);
     return true;
   }
 
@@ -943,6 +1132,17 @@ struct Clean
     fs::rename(tmpPath(dir, kMapFile), dir / kMapFile, ec);
     if (ec)
       throw std::runtime_error(std::string("cannot rename ") + kMapFile + ": " + ec.message());
+    // The coloured copy goes with the map it was made of, or not at all: one
+    // left by an earlier clean holds other points than this map.pcd.
+    if (rgb_ready) {
+      fs::rename(tmpPath(dir, kMapRgbFile), dir / kMapRgbFile, ec);
+      if (ec) {
+        dropColour(std::string("cannot rename ") + kMapRgbFile + ": " + ec.message());
+      } else {
+        out.rgb_written = true;
+      }
+    }
+    if (!out.rgb_written) fs::remove(dir / kMapRgbFile, ec);
     if (building) {
       fs::rename(tmpPath(dir, kOctomapFile), dir / kOctomapFile, ec);
       if (ec) {
@@ -988,7 +1188,7 @@ bool clean(
       std::string(key) + " is not set: it is the robot's body and has no default");
   }
   auto removeTmp = [&]() {
-    for (const char * name : {kMapFile, kOctomapFile}) {
+    for (const char * name : {kMapFile, kOctomapFile, kMapRgbFile}) {
       std::error_code ec;
       std::filesystem::remove(tmpPath(dir, name), ec);
     }

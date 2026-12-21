@@ -18,6 +18,7 @@
 // dynamic rule; the path rule (track_clear_radius) takes it.
 #include <gtest/gtest.h>
 #include <octomap/OcTree.h>
+#include <opencv2/imgcodecs.hpp>
 #include <pcl/io/pcd_io.h>
 #include <pcl/point_cloud.h>
 #include <pcl/point_types.h>
@@ -28,10 +29,12 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "syncai_mapping/dynamic_removal/remover.hpp"
+#include "syncai_mapping/pgos/keyframe_images.h"
 #include "syncai_mapping/pgos/sessions.h"
 
 using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
@@ -445,6 +448,107 @@ TEST_F(MapCleanTest, WhatThePathNeverReachedStays)
   const Outcome o = clean();
   EXPECT_GT(o.blockerKeptShare(), 0.9);
   EXPECT_EQ(o.blocker_voxels_occupied, o.blocker_voxels);
+}
+
+// ---- map_rgb.pcd: the map's points coloured from the frames saved with the keyframes ----
+
+// A camera looking along the robot's x (optical frame: z forward, x right, y down), at the
+// keyframes' own origin, with a frame per keyframe whose left half is red and right half blue
+// (light ones: a saturated blue is as dark as a lens barrel, which the colouring leaves out):
+// what is left of the path (y above kPathY) is red, what is right of it blue.
+void saveFrames(const fs::path & dir, size_t keyframes, bool broken = false)
+{
+  CameraRecord camera;
+  camera.model = "equidistant";
+  camera.width = 640;
+  camera.height = 480;
+  camera.k = {200.0, 0.0, 320.0, 0.0, 200.0, 240.0, 0.0, 0.0, 1.0};
+  camera.d = {0.0, 0.0, 0.0, 0.0};
+  camera.quat_xyzw = {-0.5, 0.5, -0.5, 0.5};
+
+  cv::Mat picture(camera.height, camera.width, CV_8UC3, cv::Scalar(255, 120, 120));    // BGR: blue
+  picture(cv::Rect(0, 0, camera.width / 2, camera.height)) = cv::Scalar(60, 60, 255);  // red
+  std::vector<uint8_t> jpeg;
+  ASSERT_TRUE(cv::imencode(".jpg", picture, jpeg));
+  if (broken) jpeg.assign(64, 0x42);
+
+  fs::create_directories(dir / kImagesDir);
+  std::map<size_t, double> frame_dt;
+  for (size_t i = 0; i < keyframes; ++i) {
+    std::ofstream(dir / kImagesDir / imageName(i), std::ios::binary)
+      .write(reinterpret_cast<const char *>(jpeg.data()), static_cast<std::streamsize>(jpeg.size()));
+    frame_dt[i] = 0.0;
+  }
+  writeImagesJson(dir, camera, frame_dt);
+}
+
+TEST_F(MapCleanTest, TheMapIsColouredFromTheKeyframesFrames)
+{
+  save({wholeRoom(10, false)});
+  saveFrames(m_dir, 10);
+  const Outcome o = clean();
+  EXPECT_TRUE(o.m.rgb_written) << o.m.rgb_error;
+  EXPECT_EQ(o.m.rgb_keyframes, 10u);
+  EXPECT_GT(o.m.rgb_points_seen, 0u);
+  EXPECT_GT(o.m.rgb_points_filled, 0u);
+  EXPECT_EQ(o.m.rgb_image_masked, 0.0);  // one picture in every frame: no mask, not all of it
+  // Every keyframe saw every place in the same colour.
+  EXPECT_LT(o.m.rgb_color_std, 10.0);
+
+  // map.pcd's points, in its order.
+  pcl::PointCloud<pcl::PointXYZI> map;
+  pcl::PointCloud<pcl::PointXYZRGB> rgb;
+  ASSERT_EQ(pcl::io::loadPCDFile((m_dir / dr::kMapFile).string(), map), 0);
+  ASSERT_EQ(pcl::io::loadPCDFile((m_dir / dr::kMapRgbFile).string(), rgb), 0);
+  ASSERT_EQ(rgb.size(), map.size());
+  size_t red = 0, blue = 0, grey = 0;
+  for (size_t i = 0; i < map.size(); ++i) {
+    const auto & p = rgb[i];
+    ASSERT_EQ(p.x, map[i].x);
+    ASSERT_EQ(p.z, map[i].z);
+    if (p.x > kOff + kRoomX - 0.05) {
+      // The far wall, ahead of every keyframe: seen by the first ones, and where a later one
+      // stands too near to have it in the picture, filled with what they saw.
+      if (p.y > kPathY + 0.3) {
+        ASSERT_TRUE(p.r > 200 && p.b < 110) << int(p.r) << " " << int(p.g) << " " << int(p.b);
+        ++red;
+      } else if (p.y < kPathY - 0.3) {
+        ASSERT_TRUE(p.b > 200 && p.r < 170) << int(p.r) << " " << int(p.g) << " " << int(p.b);
+        ++blue;
+      }
+    } else if (p.x < kOff + 0.05) {
+      // The wall behind them all: no frame shows it, so it keeps the lidar's intensity.
+      ASSERT_TRUE(p.r == 1 && p.g == 1 && p.b == 1);
+      ++grey;
+    }
+  }
+  EXPECT_GT(red, 100u);
+  EXPECT_GT(blue, 100u);
+  EXPECT_GT(grey, 100u);
+}
+
+// Colour is given up, never the clean: the map is cleaned as without frames, and a coloured copy
+// of an earlier clean, which holds other points, goes.
+TEST_F(MapCleanTest, FramesThatCannotBeReadCostOnlyTheColour)
+{
+  save({wholeRoom(10, false)});
+  saveFrames(m_dir, 10, true);
+  std::ofstream(m_dir / dr::kMapRgbFile) << "stale";
+  const Outcome o = clean();
+  EXPECT_FALSE(o.m.rgb_written);
+  EXPECT_NE(o.m.rgb_error, "");
+  EXPECT_GT(o.m.map_points_kept, 0u);
+  EXPECT_FALSE(fs::exists(m_dir / dr::kMapRgbFile));
+  EXPECT_FALSE(fs::exists(dr::tmpPath(m_dir, dr::kMapRgbFile)));
+}
+
+TEST_F(MapCleanTest, AMapSavedWithoutFramesHasNoColouredCopy)
+{
+  save({wholeRoom(10, false)});
+  const Outcome o = clean();
+  EXPECT_FALSE(o.m.rgb_written);
+  EXPECT_EQ(o.m.rgb_error, "");
+  EXPECT_FALSE(fs::exists(m_dir / dr::kMapRgbFile));
 }
 
 // Off the path (the crate stands 2 m from it, always there): untouched.

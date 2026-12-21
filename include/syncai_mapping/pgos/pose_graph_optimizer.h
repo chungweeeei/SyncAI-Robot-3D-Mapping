@@ -11,6 +11,8 @@
 #include <pcl/kdtree/kdtree_flann.h>
 #include <small_gicp/pcl/pcl_registration.hpp>
 
+#include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -38,6 +40,11 @@ struct KeyPoseWithCloud
   // Path length (m) from the run's first keyframe, along the LIO poses.
   double travelled = 0.0;
   CloudType::Ptr body_cloud;
+  // The camera frame taken with this keyframe: the JPEG as it was received, never re-encoded
+  // (images/<i>.jpg of a save). Null when no frame was near enough in time.
+  std::shared_ptr<const std::vector<uint8_t>> image;
+  // That frame's exposure time minus `time`, s.
+  double image_dt = 0.0;
   // body_cloud voxelised to pgo_node's map_cloud_resolution at insertion, for the live merge, so
   // it never transforms and stacks the dense clouds. Body frame, so a loop never invalidates it.
   // Null when that resolution is <= 0 (the merge then uses body_cloud).
@@ -264,6 +271,12 @@ public:
   void setNewestPreview(const CloudType::Ptr & preview)
   {
     m_key_poses.back().preview_cloud = preview;
+  }
+  // And keyframe i's camera frame, which mostly arrives after the keyframe was made.
+  void setKeyImage(size_t i, std::shared_ptr<const std::vector<uint8_t>> image, double dt)
+  {
+    m_key_poses[i].image = std::move(image);
+    m_key_poses[i].image_dt = dt;
   }
 
   M3D offsetR() { return m_r_offset; }

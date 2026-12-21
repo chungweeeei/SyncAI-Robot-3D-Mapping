@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -174,6 +175,54 @@ TEST_F(MapReaderTest, UnusableSessionsAreIgnored)
     EXPECT_EQ(map.session_starts, std::vector<size_t>{0}) << text;
     EXPECT_EQ(map.key_poses.size(), 10u) << text;
   }
+}
+
+// The camera frames go out as the bytes they came in as, and come back on their keyframes.
+TEST_F(MapReaderTest, CameraFramesSurviveARoundTrip)
+{
+  std::mt19937 rng(13);
+  std::vector<KeyPoseWithCloud> written = randomKeyPoses(4, rng);
+  const std::vector<uint8_t> jpeg_a = {0xff, 0xd8, 0x00, 0x01, 0x02, 0xff, 0xd9};
+  const std::vector<uint8_t> jpeg_b = {0xff, 0xd8, 0x0a, 0xff, 0xd9};
+  written[0].image = std::make_shared<const std::vector<uint8_t>>(jpeg_a);
+  written[0].image_dt = -0.004;
+  written[2].image = std::make_shared<const std::vector<uint8_t>>(jpeg_b);
+  written[2].image_dt = 0.011;
+  CameraRecord camera;
+  camera.model = "equidistant";
+  camera.width = 1280;
+  camera.height = 720;
+  camera.k = {500.0, 0.0, 640.0, 0.0, 500.0, 360.0, 0.0, 0.0, 1.0};
+  camera.d = {-0.01, 0.002, 0.0, 0.0};
+  camera.xyz = {0.07, -0.02, 0.0};
+
+  // Without a camera the frames are not written: there is nothing to say what they show.
+  writeKeyframes(m_dir, written, {0});
+  EXPECT_FALSE(fs::exists(m_dir / kImagesFile));
+  EXPECT_FALSE(fs::exists(m_dir / kImagesDir));
+  EXPECT_FALSE(readSavedMap(m_dir).camera);
+
+  writeKeyframes(m_dir, written, {0}, &camera);
+  EXPECT_FALSE(fs::exists(m_dir / kImagesDir / "1.jpg"));
+  SavedMap read = readSavedMap(m_dir);
+  EXPECT_TRUE(read.warning.empty()) << read.warning;
+  ASSERT_TRUE(read.camera);
+  EXPECT_EQ(cameraDifference(*read.camera, camera), nullptr);
+  ASSERT_TRUE(read.key_poses[0].image && read.key_poses[2].image);
+  EXPECT_EQ(*read.key_poses[0].image, jpeg_a);
+  EXPECT_EQ(*read.key_poses[2].image, jpeg_b);
+  EXPECT_DOUBLE_EQ(read.key_poses[2].image_dt, 0.011);
+  EXPECT_FALSE(read.key_poses[1].image || read.key_poses[3].image);
+
+  // A frame gone from disk leaves its keyframe without one; an images.json that cannot be read
+  // leaves the map without any, and says so.
+  fs::remove(m_dir / kImagesDir / "2.jpg");
+  read = readSavedMap(m_dir);
+  EXPECT_TRUE(read.key_poses[0].image && !read.key_poses[2].image);
+  writeText(m_dir / kImagesFile, "{");
+  read = readSavedMap(m_dir);
+  EXPECT_NE(read.warning.find(kImagesFile), std::string::npos);
+  EXPECT_FALSE(read.camera || read.key_poses[0].image);
 }
 
 TEST_F(MapReaderTest, RefusesWhatIsNotAWholeMap)

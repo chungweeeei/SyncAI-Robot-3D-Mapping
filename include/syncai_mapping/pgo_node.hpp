@@ -15,7 +15,9 @@
 #include <message_filters/synchronizer.h>
 #include <pcl_conversions/pcl_conversions.h>
 #include <sys/types.h>
+#include <tf2_ros/buffer.h>
 #include <tf2_ros/transform_broadcaster.h>
+#include <tf2_ros/transform_listener.h>
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +37,8 @@
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "sensor_msgs/msg/camera_info.hpp"
+#include "sensor_msgs/msg/compressed_image.hpp"
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "std_msgs/msg/string.hpp"
@@ -48,6 +52,7 @@
 #include "syncai_mapping/map_clean_launcher.hpp"
 #include "syncai_mapping/map_cloud_handoff.hpp"
 #include "syncai_mapping/pgos/commons.h"
+#include "syncai_mapping/pgos/keyframe_images.h"
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 #include "syncai_mapping/pgos/session_aligner.h"
 #include "visualization_msgs/msg/marker.hpp"
@@ -96,6 +101,18 @@ struct NodeConfig
   std::string resume_last_pose_file;
   double resume_last_pose_radius_m = 1.0;
   double resume_last_pose_yaw_deg = 20.0;
+  // The camera a keyframe's frame is kept from (images/ of a save, which clean_map colours
+  // map_rgb.pcd from). Names under the robot's namespace, as the inputs above; an empty
+  // image_topic (the default, and the M20's) = no camera, and nothing is subscribed.
+  std::string image_topic;
+  std::string camera_info_topic;
+  // The URDF link the keyframes' body frame is (the G23's lidar_top_imu): the camera's mount is
+  // read from TF against it.
+  std::string camera_body_frame;
+  // Seconds from a frame's exposure to its stamp.
+  double image_latency_sec = 0.0;
+  // A keyframe takes the frame nearest its own time, when one is within this, s.
+  double image_max_dt_sec = 0.05;
   // Post-save cleaning (see startMapClean). dynamic_removal::Params documents each parameter.
   bool map_clean_enabled = true;
   int map_clean_nice = 10;
@@ -202,6 +219,16 @@ private:
 
   // 50 ms timer: keyframe selection, loop search, smoothing, TF, outputs.
   void timerCB();
+
+  // ---- Camera frames for the keyframes ----
+  void imageCB(sensor_msgs::msg::CompressedImage::ConstSharedPtr msg);
+  // Hands each keyframe still waiting its frame, once no nearer one can come; `all`: now, from
+  // what has arrived (a save). Under m_pgo_mutex.
+  void settleKeyImages(bool all);
+  // The camera as it is now: its camera_info and its mount from TF. Without one, `why`.
+  std::optional<CameraRecord> liveCamera(std::string & why);
+  // One line at the start of a run: whether its keyframes will have frames, and why not.
+  void logCamera(const char * tag);
 
   // The "map so far" merge: claimed on the timer thread, run on the worker.
   void publishMapCloud(builtin_interfaces::msg::Time & time);
@@ -345,6 +372,16 @@ private:
   std::shared_ptr<message_filters::Synchronizer<message_filters::sync_policies::ApproximateTime<
     sensor_msgs::msg::PointCloud2, nav_msgs::msg::Odometry>>>
     m_sync;
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr m_image_sub;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr m_camera_info_sub;
+  std::shared_ptr<tf2_ros::Buffer> m_tf_buffer;
+  std::shared_ptr<tf2_ros::TransformListener> m_tf_listener;
+  // The frames of the last kImageBufferSec, by stamp, and the camera's latched info.
+  std::mutex m_image_mutex;
+  std::deque<sensor_msgs::msg::CompressedImage::ConstSharedPtr> m_images;
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr m_camera_info;
+  // (keyframe index, its time) of the keyframes still without a frame. Under m_pgo_mutex.
+  std::deque<std::pair<size_t, double>> m_image_pending;
   // Experiment (env PGO_AHRS_TOPIC): the vendor IMU's orientation as (stamp, up in the body).
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_ahrs_sub;
   std::mutex m_ahrs_mutex;

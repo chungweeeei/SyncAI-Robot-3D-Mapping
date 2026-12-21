@@ -42,6 +42,10 @@ inline constexpr const char * kMapFile = "map.pcd";
 // no node). A voxel removed from map.pcd is free if a ray passed through it,
 // else unknown.
 inline constexpr const char * kOctomapFile = "octomap.bt";
+// For a map saved with camera frames (images.json): map.pcd's points, in its
+// order, with a colour each (x y z rgb). Never read by navigation, and never a
+// reason for the clean to fail.
+inline constexpr const char * kMapRgbFile = "map_rgb.pcd";
 
 // <dir>/<name>.tmp: what a file here is written as before it is renamed over
 // <name>, and what a new save removes of a clean it stopped.
@@ -226,6 +230,19 @@ struct Measurements
   size_t octomap_floor_restored = 0;  // hit floor voxels the misses had made free
   size_t octomap_floor_filled = 0;    // floor voxels inferred (floor_fill_radius)
   std::string octomap_error;          // why a requested tree was not written; "" otherwise
+  // map_rgb.pcd; all zero for a map saved without camera frames.
+  bool rgb_written = false;
+  size_t rgb_keyframes = 0;  // keyframes whose camera frame was read
+  // Share of the frame that colours nothing: what moves with the camera (lens
+  // barrel, the robot's own body), found in the frames. 0 = none.
+  double rgb_image_masked = 0.0;
+  size_t rgb_points_seen = 0;    // kept points their own keyframe's frame shows
+  size_t rgb_points_filled = 0;  // the others that took their voxel's colour (the rest: grey)
+  // Mean over the voxels of the spread (standard deviation, 0-255) of the
+  // brightness their points were given: lowest when the frames are taken at
+  // their keyframes' own moment, so image_latency_sec is tuned by it.
+  double rgb_color_std = 0.0;
+  std::string rgb_error;  // why a map with camera frames got no map_rgb.pcd; "" otherwise
   double elapsed_s = 0.0;
 };
 
@@ -240,7 +257,7 @@ struct MeasurementField
     std::string Measurements::*>
     member;
 };
-inline const std::array<MeasurementField, 21> kMeasurementFields = {{
+inline const std::array<MeasurementField, 28> kMeasurementFields = {{
   {"keyframes", &Measurements::keyframes},
   {"skipped_patches", &Measurements::skipped_patches},
   {"points", &Measurements::points},
@@ -261,6 +278,13 @@ inline const std::array<MeasurementField, 21> kMeasurementFields = {{
   {"octomap_floor_restored", &Measurements::octomap_floor_restored},
   {"octomap_floor_filled", &Measurements::octomap_floor_filled},
   {"octomap_error", &Measurements::octomap_error},
+  {"rgb_written", &Measurements::rgb_written},
+  {"rgb_keyframes", &Measurements::rgb_keyframes},
+  {"rgb_image_masked", &Measurements::rgb_image_masked},
+  {"rgb_points_seen", &Measurements::rgb_points_seen},
+  {"rgb_points_filled", &Measurements::rgb_points_filled},
+  {"rgb_color_std", &Measurements::rgb_color_std},
+  {"rgb_error", &Measurements::rgb_error},
   {"elapsed_s", &Measurements::elapsed_s},
 }};
 
@@ -280,8 +304,9 @@ public:
   using std::runtime_error::runtime_error;
 };
 
-// Replace <dir>/map.pcd (and with Params::octomap write octomap.bt) from
-// poses.txt + patches/, via .tmp + rename; .tmp files are removed on failure.
+// Replace <dir>/map.pcd (and with Params::octomap write octomap.bt; for a map
+// with images.json, map_rgb.pcd) from poses.txt + patches/, via .tmp + rename;
+// .tmp files are removed on failure.
 // A save into dir mid-clean changes poses.txt's fingerprint and fails this
 // one ("superseded") rather than rename the OLD save's outputs over it.
 // Throws InputError or std::runtime_error naming files relative to dir only:

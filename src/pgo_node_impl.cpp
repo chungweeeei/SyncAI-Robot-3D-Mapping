@@ -1,4 +1,5 @@
 #include <pcl/common/io.h>
+#include <tf2/exceptions.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -39,6 +40,15 @@ std::string parentNamespace(const std::string & ns)
 {
   const auto slash = ns.find_last_of('/');
   return (slash == std::string::npos || slash == 0) ? std::string() : ns.substr(0, slash);
+}
+
+// How long a camera frame waits for its keyframe: Point-LIO's and the pose graph's delay behind
+// the scan, with room. ~30 frames a second, 150 KB each.
+constexpr double kImageBufferSec = 3.0;
+
+double stampOf(const sensor_msgs::msg::CompressedImage & msg)
+{
+  return rclcpp::Time(msg.header.stamp).seconds();
 }
 
 }  // namespace
@@ -102,6 +112,37 @@ PGONode::PGONode() : Node("pgo_node")
       ahrs_opts);
     RCLCPP_WARN(
       get_logger(), "[PGONode] experiment: keyframe tilt prior from the AHRS on %s", topic);
+  }
+  if (!m_node_config.image_topic.empty()) {
+    // Its own group, as the AHRS's: behind timerCB's optimisation the frame a keyframe wants
+    // would be pushed out of the queue.
+    rclcpp::SubscriptionOptions image_opts;
+    image_opts.callback_group =
+      this->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
+    m_image_sub = this->create_subscription<sensor_msgs::msg::CompressedImage>(
+      m_node_config.image_topic, rclcpp::SensorDataQoS(rclcpp::KeepLast(5)),
+      std::bind(&PGONode::imageCB, this, std::placeholders::_1), image_opts);
+    // Latched by the camera's node, so it must be asked for as such.
+    m_camera_info_sub = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      m_node_config.camera_info_topic, rclcpp::QoS(1).reliable().transient_local(),
+      [this](sensor_msgs::msg::CameraInfo::ConstSharedPtr msg) {
+        std::lock_guard<std::mutex> lock(m_image_mutex);
+        m_camera_info = std::move(msg);
+      },
+      image_opts);
+    // Only for the camera's mount, a static transform.
+    m_tf_buffer = std::make_shared<tf2_ros::Buffer>(this->get_clock());
+    m_tf_listener = std::make_shared<tf2_ros::TransformListener>(*m_tf_buffer);
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[PGONode] keyframes keep the camera frame of %s nearest their own time (within %.3f s, "
+      "latency %.3f s; camera_info on %s, mounted on %s)",
+      m_node_config.image_topic.c_str(), m_node_config.image_max_dt_sec,
+      m_node_config.image_latency_sec, m_node_config.camera_info_topic.c_str(),
+      m_node_config.camera_body_frame.c_str());
+  } else {
+    RCLCPP_INFO(
+      this->get_logger(), "[PGONode] no image_topic: maps are saved without camera frames");
   }
   m_timer = this->create_wall_timer(50ms, std::bind(&PGONode::timerCB, this));
   m_status_timer = this->create_wall_timer(1s, std::bind(&PGONode::statusTimerCB, this));
@@ -253,6 +294,28 @@ void PGONode::loadParameters()
     this->declare_parameter("map_cloud_pub_period", m_node_config.map_cloud_pub_period);
   m_node_config.start_on_launch =
     this->declare_parameter("start_on_launch", m_node_config.start_on_launch);
+
+  // The camera: names under the robot's namespace too (an absolute topic is taken as it is).
+  auto under_robot = [&robot_ns](const std::string & name) {
+    return name.empty() || name[0] == '/' ? name : robot_ns + "/" + name;
+  };
+  m_node_config.image_topic = under_robot(this->declare_parameter("image_topic", std::string()));
+  m_node_config.camera_info_topic =
+    under_robot(this->declare_parameter("camera_info_topic", std::string("camera_info")));
+  const std::string camera_body = this->declare_parameter("camera_body_frame", std::string());
+  m_node_config.camera_body_frame =
+    robot_ns.empty() ? camera_body : robot_ns.substr(1) + "/" + camera_body;
+  m_node_config.image_latency_sec =
+    this->declare_parameter("image_latency_sec", m_node_config.image_latency_sec);
+  m_node_config.image_max_dt_sec =
+    this->declare_parameter("image_max_dt_sec", m_node_config.image_max_dt_sec);
+  if (!m_node_config.image_topic.empty() && camera_body.empty()) {
+    RCLCPP_ERROR(
+      this->get_logger(),
+      "[PGONode] image_topic is set without camera_body_frame (the link the camera's mount is "
+      "read against): no camera frames are kept");
+    m_node_config.image_topic.clear();
+  }
 
   // PoseGraphOptimizerConfig. The params file must match each key's type: `10` for a double key
   // (or `5.0` for an int one) throws InvalidParameterTypeException at startup.
@@ -637,6 +700,9 @@ void PGONode::timerCB()
   // Whole body; see the m_pgo_mutex declaration.
   std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
 
+  // Before the early returns: the frame a keyframe wants mostly arrives after it.
+  settleKeyImages(false);
+
   PendingPair pair;
   {
     std::lock_guard<std::mutex> lock(m_state.message_mutex);
@@ -682,9 +748,11 @@ void PGONode::timerCB()
     }
   }
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
-  if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
+  if (m_pgo->addKeyPose(cp)) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
-    m_pgo->setNewestPreview(voxelized(cp.cloud, m_node_config.map_cloud_resolution));
+    if (m_node_config.map_cloud_resolution > 0)
+      m_pgo->setNewestPreview(voxelized(cp.cloud, m_node_config.map_cloud_resolution));
+    if (m_image_sub) m_image_pending.emplace_back(m_pgo->keyPoses().size() - 1, cp.pose.second);
   }
 
   m_pgo->searchForLoopPairs();
@@ -757,6 +825,114 @@ void PGONode::timerCB()
 
   // Only a keyframe tick gets here, which is exactly when the merged map changed.
   publishMapCloud(cur_time);
+}
+
+void PGONode::imageCB(sensor_msgs::msg::CompressedImage::ConstSharedPtr msg)
+{
+  std::lock_guard<std::mutex> lock(m_image_mutex);
+  if (m_state.phase.load() != syncai_common::msg::MappingStatus::MAPPING) {
+    m_images.clear();
+    return;
+  }
+  const double stamp = stampOf(*msg);
+  if (!m_images.empty() && stamp <= stampOf(*m_images.back())) {
+    // Out of order: dropped, so the buffer stays sorted. Far back: the clock restarted (a bag
+    // played again), and the frames held are of no keyframe to come.
+    if (stampOf(*m_images.back()) - stamp < kImageBufferSec) return;
+    m_images.clear();
+  }
+  m_images.push_back(std::move(msg));
+  while (stamp - stampOf(*m_images.front()) > kImageBufferSec) m_images.pop_front();
+}
+
+void PGONode::settleKeyImages(bool all)
+{
+  if (m_image_pending.empty()) return;
+  std::vector<sensor_msgs::msg::CompressedImage::ConstSharedPtr> frames;
+  {
+    std::lock_guard<std::mutex> lock(m_image_mutex);
+    frames.assign(m_images.begin(), m_images.end());
+  }
+  std::vector<double> stamps;
+  stamps.reserve(frames.size());
+  for (const auto & frame : frames) stamps.push_back(stampOf(*frame));
+
+  const double max_dt = m_node_config.image_max_dt_sec;
+  while (!m_image_pending.empty()) {
+    const auto [index, time] = m_image_pending.front();
+    const double want = time + m_node_config.image_latency_sec;
+    // A nearer frame can still come until the newest one is max_dt past the wanted time.
+    if (!all && (stamps.empty() || stamps.back() < want + max_dt)) break;
+    if (const auto best = pickFrame(stamps, want, max_dt)) {
+      // The JPEG of the message itself, kept alive through it: no copy.
+      const auto & frame = frames[*best];
+      m_pgo->setKeyImage(
+        index, std::shared_ptr<const std::vector<uint8_t>>(frame, &frame->data),
+        stamps[*best] - want);
+    }
+    m_image_pending.pop_front();
+  }
+}
+
+std::optional<CameraRecord> PGONode::liveCamera(std::string & why)
+{
+  if (!m_image_sub) {
+    why = "this robot model has no image_topic";
+    return std::nullopt;
+  }
+  sensor_msgs::msg::CameraInfo::ConstSharedPtr info;
+  {
+    std::lock_guard<std::mutex> lock(m_image_mutex);
+    info = m_camera_info;
+  }
+  if (!info) {
+    why = "no camera_info was received on " + m_node_config.camera_info_topic;
+    return std::nullopt;
+  }
+  if (!(info->k[0] > 0.0) || info->width == 0 || info->height == 0) {
+    why = "the camera_info on " + m_node_config.camera_info_topic + " holds no calibration";
+    return std::nullopt;
+  }
+  geometry_msgs::msg::TransformStamped mount;
+  try {
+    // Camera frame -> body frame: the camera's pose in the keyframes' frame.
+    mount = m_tf_buffer->lookupTransform(
+      m_node_config.camera_body_frame, info->header.frame_id, tf2::TimePointZero);
+  } catch (const tf2::TransformException & e) {
+    why = "TF has no " + m_node_config.camera_body_frame + " -> " + info->header.frame_id + " (" +
+          e.what() + ")";
+    return std::nullopt;
+  }
+  CameraRecord camera;
+  camera.model = info->distortion_model;
+  camera.width = static_cast<int>(info->width);
+  camera.height = static_cast<int>(info->height);
+  std::copy(info->k.begin(), info->k.end(), camera.k.begin());
+  camera.d = info->d;
+  const auto & t = mount.transform.translation;
+  const auto & q = mount.transform.rotation;
+  camera.xyz = {t.x, t.y, t.z};
+  camera.quat_xyzw = {q.x, q.y, q.z, q.w};
+  camera.latency = m_node_config.image_latency_sec;
+  return camera;
+}
+
+void PGONode::logCamera(const char * tag)
+{
+  if (!m_image_sub) return;
+  std::string why;
+  if (const auto camera = liveCamera(why)) {
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[PGONode][%s] this run's keyframes keep a camera frame each (%s, %d x %d)", tag,
+      camera->model.c_str(), camera->width, camera->height);
+  } else {
+    RCLCPP_WARN(
+      this->get_logger(),
+      "[PGONode][%s] the map of this run will have no colour unless that changes before the "
+      "save: %s",
+      tag, why.c_str());
+  }
 }
 
 void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
@@ -905,6 +1081,7 @@ void PGONode::stopRunLocked(const builtin_interfaces::msg::Time & now)
   // among them (resumeMappingCB sets both again after this).
   m_pgo = std::make_shared<PoseGraphOptimizer>(m_pgo_config);
   m_prior_dir.clear();
+  m_image_pending.clear();
 
   {
     std::lock_guard<std::mutex> lock(m_state.message_mutex);
@@ -1057,6 +1234,7 @@ void PGONode::startMappingCB(
         "the robot still until then."
       : "Mapping started over the running odometry; the map origin is where the LIO started.";
   RCLCPP_WARN(this->get_logger(), "[PGONode][startMappingCB] %s", response->message.c_str());
+  logCamera("startMappingCB");
 }
 
 // Discard the graph and start a new map in place: MAPPING -> MAPPING. Refused while IDLE, so a
@@ -1169,6 +1347,24 @@ void PGONode::resumeMappingCB(
   response->prior_key_poses = static_cast<uint32_t>(saved.key_poses.size());
   if (!saved.warning.empty())
     RCLCPP_WARN(this->get_logger(), "[PGONode][%s] %s", tag, saved.warning.c_str());
+  // The saved keyframes' camera frames go into the new map only when they are of the camera this
+  // run has: images.json holds one camera. The saved map's own directory keeps them either way.
+  if (saved.camera) {
+    std::string why;
+    const auto live = liveCamera(why);
+    if (live) {
+      const char * difference = cameraDifference(*live, *saved.camera);
+      why = difference ? std::string("this robot's camera has ") + difference : std::string();
+    }
+    if (!why.empty()) {
+      for (KeyPoseWithCloud & kp : saved.key_poses) kp.image.reset();
+      RCLCPP_WARN(
+        this->get_logger(),
+        "[PGONode][%s] the saved map's camera frames are left out of this run (%s): the map "
+        "saved from it has colour where the new keyframes saw, and nowhere else",
+        tag, why.c_str());
+    }
+  }
   // The live merge's input, as timerCB makes it for a new keyframe: without it every merge would
   // stack the saved map's dense clouds.
   if (m_node_config.map_cloud_resolution > 0) {
@@ -1367,6 +1563,7 @@ void PGONode::resumeMappingCB(
                         : "global search",
     aligned.candidates, aligned.registration.overlap_ratio, aligned.registration.inlier_ratio,
     aligned.registration.fitness, aligned.tilt_residual_deg);
+  logCamera(tag);
 }
 
 // Serialise the run to disk and END it: MAPPING -> IDLE (keyframes freed, empty map published,
@@ -1439,6 +1636,7 @@ void PGONode::saveMapsCB(
 
   // pcl throws on a write failure; a throw out of a service callback would take the node down.
   // Caught, reported, and the run kept.
+  std::string colour_note;
   try {
     if (request->save_patches) {
       if (std::filesystem::exists(patches_dir)) {
@@ -1453,12 +1651,35 @@ void PGONode::saveMapsCB(
       // A clean of the previous save here may still be running; its input is being replaced.
       stopMapCleanFor(p_dir);
       MapCleanLauncher::removeOutputs(p_dir);
+      // The previous save's camera frames, and the mesh a tool made from that map.
+      std::filesystem::remove_all(p_dir / kImagesDir);
+      std::filesystem::remove(p_dir / kImagesFile);
+      std::filesystem::remove_all(p_dir / "mesh");
       RCLCPP_INFO(this->get_logger(), "Patches Path: %s", patches_dir.string().c_str());
     }
     RCLCPP_INFO(this->get_logger(), "SAVE MAP TO %s", map_path.string().c_str());
 
-    // patches/, poses.txt and, for a resumed run, sessions.json (map_writer.h).
-    if (request->save_patches) writeKeyframes(p_dir, m_pgo->keyPoses(), m_pgo->sessionStarts());
+    // The camera frames go with the keyframes, when there is a camera to say what they show.
+    std::optional<CameraRecord> camera;
+    if (request->save_patches && m_image_sub) {
+      settleKeyImages(true);
+      size_t with_frame = 0;
+      for (const KeyPoseWithCloud & kp : m_pgo->keyPoses()) with_frame += kp.image ? 1 : 0;
+      std::string why;
+      camera = liveCamera(why);
+      if (camera && with_frame == 0) {
+        camera.reset();
+        why = "no frame of " + m_node_config.image_topic + " came within " +
+              std::to_string(m_node_config.image_max_dt_sec) + " s of any keyframe";
+      }
+      colour_note = camera ? " Camera frames kept for " + std::to_string(with_frame) + " of " +
+                               std::to_string(m_pgo->keyPoses().size()) + " keyframes."
+                           : " No camera frames kept: " + why + ".";
+    }
+
+    // patches/, poses.txt, for a resumed run sessions.json, and the camera frames (map_writer.h).
+    if (request->save_patches)
+      writeKeyframes(p_dir, m_pgo->keyPoses(), m_pgo->sessionStarts(), camera ? &*camera : nullptr);
 
     // Streamed, never merged in memory: see map_writer.h. Atomic, so a failed save leaves the
     // previous map.pcd whole rather than truncated.
@@ -1488,7 +1709,7 @@ void PGONode::saveMapsCB(
   response->message =
     "Map saved (" + std::to_string(saved) + " keyframes" +
     (resumed > 0 ? ", " + std::to_string(saved - resumed) + " of them new" : std::string()) +
-    "). Mapping stopped — start it again for another map." + clean_note;
+    "). Mapping stopped — start it again for another map." + colour_note + clean_note;
   RCLCPP_WARN(
     this->get_logger(), "[PGONode][saveMapsCB] %s (%s)", response->message.c_str(),
     map_path.string().c_str());

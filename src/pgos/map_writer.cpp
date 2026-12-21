@@ -5,6 +5,7 @@
 
 #include <fstream>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -71,7 +72,7 @@ void writeMergedMapPcd(
 
 void writeKeyframes(
   const std::filesystem::path & dir, const std::vector<KeyPoseWithCloud> & key_poses,
-  const std::vector<size_t> & session_starts)
+  const std::vector<size_t> & session_starts, const CameraRecord * camera)
 {
   const std::filesystem::path patches_dir = dir / "patches";
   std::filesystem::create_directories(patches_dir);
@@ -95,6 +96,25 @@ void writeKeyframes(
   }
 
   writeSessions(dir, key_poses.size(), session_starts);
+
+  if (!camera) return;
+  const std::filesystem::path images_dir = dir / kImagesDir;
+  std::filesystem::create_directories(images_dir);
+  std::map<size_t, double> frame_dt;
+  for (size_t i = 0; i < key_poses.size(); i++) {
+    const KeyPoseWithCloud & kp = key_poses[i];
+    if (!kp.image) continue;
+    const std::filesystem::path path = images_dir / imageName(i);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(
+      reinterpret_cast<const char *>(kp.image->data()),
+      static_cast<std::streamsize>(kp.image->size()));
+    out.close();
+    if (!out) throw std::runtime_error("write failed: " + path.string());
+    frame_dt[i] = kp.image_dt;
+  }
+  // Last, so an images.json never names a frame that is not on disk.
+  writeImagesJson(dir, *camera, frame_dt);
 }
 
 }  // namespace syncai_mapping

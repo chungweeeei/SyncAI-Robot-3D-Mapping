@@ -39,6 +39,8 @@
   <!-- clean_map: voxel keys, ray traversal and the optional octomap.bt.
        A real rosdep key (ros-humble-octomap). -->
   <depend>octomap</depend>
+  <!-- clean_map: decoding the keyframes' camera frames for map_rgb.pcd. -->
+  <depend>libopencv-dev</depend>
   <!-- The map_cloud_file notice, map_clean.recipe.json and sessions.json (nlohmann-json3-dev). -->
   <depend>nlohmann-json-dev</depend>
 

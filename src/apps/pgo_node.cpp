@@ -13,7 +13,8 @@ int main(int argc, char ** argv)
   // Three threads: the default group serialises the timer, subscriptions and save_maps as
   // rclcpp::spin() did; the other two let start / reset_mapping block on the ResetLIO client
   // without deadlocking (handler on one, response on the other). Hence m_pgo_mutex. A fourth for
-  // the AHRS subscription's group, so a blocked start / reset never starves it.
+  // the AHRS subscription's group, so a blocked start / reset never starves it; the camera
+  // frames' group shares these (its callback only files a pointer).
   rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 4);
   executor.add_node(node);
   executor.spin();

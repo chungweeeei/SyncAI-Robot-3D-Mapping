@@ -139,6 +139,13 @@ TEST(RecipeDocument, KeysAndTheirOrderArePinned)
     "octomap_floor_restored",
     "octomap_floor_filled",
     "octomap_error",
+    "rgb_written",
+    "rgb_keyframes",
+    "rgb_image_masked",
+    "rgb_points_seen",
+    "rgb_points_filled",
+    "rgb_color_std",
+    "rgb_error",
     "elapsed_s"};
   auto keysOf = [](const nlohmann::ordered_json & object) {
     std::vector<std::string> keys;
@@ -149,6 +156,7 @@ TEST(RecipeDocument, KeysAndTheirOrderArePinned)
   dr::Measurements m;
   m.sessions_warning = "sessions.json ignored";
   m.octomap_error = "out of memory";
+  m.rgb_error = "out of memory colouring the map";
   const auto doc = nlohmann::ordered_json::parse(recipe::ok(dr::Params{}, "t", "u", m));
   EXPECT_EQ(
     keysOf(doc),
@@ -156,12 +164,13 @@ TEST(RecipeDocument, KeysAndTheirOrderArePinned)
   EXPECT_EQ(keysOf(doc.at("params")), params_keys);
   EXPECT_EQ(keysOf(doc.at("measurements")), measurement_keys);
 
-  // The two sentences only when there is one.
+  // The three sentences only when there is one.
   const auto quiet =
     nlohmann::ordered_json::parse(recipe::ok(dr::Params{}, "t", "u", dr::Measurements{}));
   EXPECT_FALSE(quiet.at("measurements").contains("sessions_warning"));
   EXPECT_FALSE(quiet.at("measurements").contains("octomap_error"));
-  EXPECT_EQ(quiet.at("measurements").size(), measurement_keys.size() - 2);
+  EXPECT_FALSE(quiet.at("measurements").contains("rgb_error"));
+  EXPECT_EQ(quiet.at("measurements").size(), measurement_keys.size() - 3);
 }
 
 // readParams: what a clean run by hand starts from, and where apply_octomap_edits takes its
