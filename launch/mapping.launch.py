@@ -108,8 +108,11 @@ OWN_LIDARS = ("mid360", "mid360s", "robosense")
 
 
 def read_lidar_source(config_path: str) -> str:
-    """[sensor.lidar] source: empty is the model's own lidar (OWN_LIDARS), anything else names
-    params/models/<model>/<source>.yaml, laid over the model's file."""
+    """
+    Return [sensor.lidar] source, empty for the model's own lidar (OWN_LIDARS).
+
+    Anything else names params/models/<model>/<source>.yaml, laid over the model's file.
+    """
     config = configparser.ConfigParser()
     config.read(config_path)
     source = config.get("sensor.lidar", "source", fallback="").strip().lower()
