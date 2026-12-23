@@ -1,0 +1,9 @@
+# Over params/models/m20.yaml when the system INI has [sensor.lidar] source: seyond -- the two
+# Seyond lidars with seyond1's IMU in place of the vendor's RoboSense and /IMU.
+
+/**/pgo_node:
+  ros__parameters:
+    # Point-LIO's body frame above the ground, m: with this source it is seyond1's IMU, 0.1211 m
+    # above base_link against the vendor IMU's 0.0435, so 0.60 - 0.0435 + 0.1211 = 0.68. Equal to
+    # the Workspace's lidar_height in params/models/m20/seyond.yaml (five packages).
+    map_clean_lidar_height: 0.68
