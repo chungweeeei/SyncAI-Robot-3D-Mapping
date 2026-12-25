@@ -2,53 +2,34 @@
 
 The ROS 2 package `syncai_mapping` (C++17, `rclcpp`), the SyncAI mapping back end: the pose graph
 and its post-save map cleaning. C++ rather than rclrs because GTSAM and PCL are far more mature
-there. Three executables:
+there. `README.md` is the authoritative behaviour reference: read the relevant section before
+changing behaviour, and update it in the same change. This file has what an edit can break.
 
-- `pgo_node`: pose graph over `syncai_pointlio`'s odometry and dense body clouds. Keyframes, loop
-  closure (small_gicp + `PlanarLoopFactor`), GTSAM iSAM2, the `map -> <robot_id>/pointlio_odom`
-  TF, and the `start_mapping` / `resume_mapping` / `save_maps` / `reset_mapping` services plus
-  `mapping_status`. `resume_mapping` loads a saved map (`pgos/map_reader`), finds the robot in it
-  (`pgos/session_aligner`: near the caller's hint, else near the pose `syncai_localizer` last
-  saved on that map, `pgos/last_pose_file`, else by searching) and maps on in its frame, with the saved keyframes held as constants
-  (`PoseGraphOptimizer::loadPrior`): nothing may ever write a loaded keyframe's pose, because
-  waypoints, `keepout.json` and `octomap_edits.json` live in that frame. A resumed run is saved
-  to another directory, with `sessions.json` beside `poses.txt` naming where each run begins.
-- `clean_map` (`dynamic_removal/`): the detached post-save job `pgo_node` spawns; it ray-casts
-  the saved patches and rewrites `map.pcd` without people and one-off returns (a resumed map run
-  by run, from `sessions.json`, so that what arrived between two runs is not taken for a
-  person). With
-  `map_clean_octomap` (default off) it also writes `octomap.bt` (free + occupied, built in the
-  same misses pass; never-seen space is unknown, removed voxels are free only if a ray passed
-  through them, hit floor-band voxels stay occupied against grazing rays, and enclosed gaps in the floor within
-  `map_clean_floor_fill_radius` of the path are closed) for the 3D global paths of `syncai_global_planner`'s `Octo3D`. Its outputs
-  are `map.pcd`, `octomap.bt` and `map_clean.recipe.json`; the 2D map is made from `map.pcd`
-  downstream, so the tree must never fail the clean (out of memory drops it, `map.pcd` still
-  goes).
-  **A cleaning parameter is one field of `dynamic_removal::Params` and one row of `kParamFields`**
+| Executable | What | Code |
+|---|---|---|
+| `pgo_node` | keyframes, loop closure, the `map -> <robot_id>/pointlio_odom` TF, the run's services | `pgo_node_impl.cpp` (the ROS shell) over the ROS-free `pgos/`, `map_cloud_handoff.*`, `map_clean_launcher.*` |
+| `clean_map` | the detached post-save job: `map.pcd` without people, optionally `octomap.bt` | `dynamic_removal/remover.cpp` (`Clean`, pass by pass), `recipe.cpp` (the status file) |
+| `apply_octomap_edits` | by hand: the console's ground patches into `octomap.bt` | `dynamic_removal/edits.cpp` |
+
+Each `main` is a thin `src/apps/<executable>.cpp`; the logic is in the libraries, which the tests
+link. Rules that hold across them:
+
+- **Nothing may ever write a loaded keyframe's pose** (`PoseGraphOptimizer::loadPrior`, a resumed
+  run): waypoints, `keepout.json` and `octomap_edits.json` live in that frame.
+- **Every reader of `poses.txt` breaks the walk where `sessions.json` says a run begins.**
+- **No file in a map directory holds the map's name or an absolute path**, error texts in the
+  sidecar included: a map is renamed with one `rename`.
+- **The tree must never fail the clean**: out of memory drops it, and `map.pcd` still goes out.
+- **`clean_map` is deterministic, byte for byte.** Check a refactor or a speed-up by comparing the
+  sha256 of `map.pcd` / `octomap.bt` before and after, on a copy of a real map.
+- **A cleaning parameter is one field of `dynamic_removal::Params` and one row of `kParamFields`**
   (`dynamic_removal/remover.hpp`): the ROS parameter `map_clean_<key>`, the `--<key>` option, the
   command line `pgo_node` spawns the clean with and the sidecar's `params` all come from that
-  table (`param_text.hpp`, `recipe.cpp`). Add the row, then the value in
-  `params/mapping_params.yaml` and the README's table; `Measurements` has the same in
-  `kMeasurementFields`. The robot's body (`min_range`, `lidar_height`, `track_clear_height`) has
-  no default anywhere: a model's `params/models/<robot_model>.yaml` sets it, and a hand run
-  takes it from the map's own sidecar.
-- `apply_octomap_edits` (`dynamic_removal/edits.*`): run by hand after the console's ground
-  editor saved `octomap_edits.json` (absolute OcTree keys of the voxels an operator marked as
-  floor, one per column). Sets each occupied and the `body_clearance` above it observed-free,
-  always starting from `octomap.raw.bt` (the clean's tree, copied there on the first apply, so
-  a rerun is idempotent and an erased patch really goes). A save and a new tree delete the
-  copy; the record stays, like `keepout.json`. The planner reads the tree at start, so a
-  patched map needs its session restarted.
-
-Each executable's `main` is a thin entry point in `src/apps/<executable>.cpp`; the logic lives in
-the libraries, which the tests link. `pgo_node` is `pgo_node_impl.cpp` (the ROS shell: parameters,
-intake, the run's state machine, the services) over three ROS-free parts: `pgos/` (the pose
-graph, in `namespace syncai_mapping`), `map_cloud_handoff.*` (the "map so far" files and their
-notice) and `map_clean_launcher.*` (the `clean_map` processes it spawns). `dynamic_removal/` is
-the cleaning itself; `remover.cpp`'s `Clean` runs it pass by pass.
-
-`README.md` is the authoritative behaviour reference (the run lifecycle, threading, loop
-verification, cleaning `map.pcd`, gotchas). Read the relevant section before changing behaviour.
+  table. Add the row, then the value in `params/mapping_params.yaml` and the README's table;
+  `Measurements` has the same in `kMeasurementFields`.
+- **The robot's body** (`min_range`, `lidar_height`, `track_clear_height`) has no default anywhere:
+  `params/models/<robot_model>.yaml` sets it, and `params/models/<robot_model>/<source>.yaml` lays
+  over that for a lidar that is not the model's own (`[sensor.lidar] source`).
 
 **The external interface is a cross-repo contract**: the package name `syncai_mapping`, executable
 names, node names / namespaces, topics, services (typed by `syncai_common`), parameters and the

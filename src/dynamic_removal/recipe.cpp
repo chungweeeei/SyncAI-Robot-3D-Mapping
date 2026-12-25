@@ -6,12 +6,11 @@
 #include <cmath>
 #include <ctime>
 #include <fstream>
-#include <stdexcept>
-#include <system_error>
 #include <type_traits>
 #include <variant>
 
 #include "nlohmann/json.hpp"
+#include "syncai_mapping/atomic_text_file.hpp"
 
 namespace syncai_mapping::dynamic_removal::recipe
 {
@@ -60,11 +59,8 @@ std::string isoUtcNow()
 
 double overallFraction(const std::string & stage, size_t done, size_t total)
 {
-  // Each stage's share of the clean's time, in the order clean() runs them,
-  // as timed on one site with the tree (README, "Cleaning map.pcd"). The
-  // misses pass ray-casts every scan and feeds the tree, which is why it is
-  // most of it; without the tree it is a smaller share and the bar only
-  // runs unevenly, never back.
+  // Each stage's rough share of the clean's time, in the order clean() runs
+  // them; a wrong share makes the bar run unevenly, never back.
   struct Share
   {
     const char * stage;
@@ -191,28 +187,11 @@ bool readParams(const std::filesystem::path & dir, Params & params, std::string 
 
 void writeAtomic(const std::filesystem::path & dir, const std::string & json)
 {
-  const std::filesystem::path final_path = dir / kSidecarFile;
   // Per-process .tmp: pgo_node and its clean both write this file, and a
   // shared .tmp would be renamed away under the other writer (ENOENT).
-  const std::filesystem::path tmp_path =
-    dir / (std::string(kSidecarFile) + "." + std::to_string(getpid()) + ".tmp");
-  {
-    std::ofstream f(tmp_path, std::ios::trunc);
-    f << json << "\n";
-    f.close();
-    if (!f) {
-      std::error_code ec;
-      std::filesystem::remove(tmp_path, ec);
-      throw std::runtime_error(std::string("cannot write ") + kSidecarFile);
-    }
-  }
-  std::error_code ec;
-  std::filesystem::rename(tmp_path, final_path, ec);
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    throw std::runtime_error(std::string("cannot rename ") + kSidecarFile + ": " + ec.message());
-  }
+  writeTextAtomic(
+    dir / kSidecarFile, dir / (std::string(kSidecarFile) + "." + std::to_string(getpid()) + ".tmp"),
+    json + "\n");
 }
 
 }  // namespace syncai_mapping::dynamic_removal::recipe

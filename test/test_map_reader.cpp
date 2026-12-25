@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "random_key_poses.h"
 #include "syncai_mapping/pgos/map_reader.h"
 #include "syncai_mapping/pgos/map_writer.h"
 
@@ -19,32 +20,6 @@ using namespace syncai_mapping;  // the pgos types, unqualified as the tests wri
 namespace
 {
 namespace fs = std::filesystem;
-
-std::vector<KeyPoseWithCloud> randomKeyPoses(size_t n, std::mt19937 & rng)
-{
-  std::uniform_real_distribution<float> coord(-20.0f, 20.0f), inten(0.0f, 255.0f);
-  std::uniform_real_distribution<double> angle(-M_PI, M_PI), tilt(-0.1, 0.1), pos(-50.0, 50.0);
-  std::uniform_int_distribution<int> count(1, 500);
-  std::vector<KeyPoseWithCloud> ret(n);
-  for (KeyPoseWithCloud & kp : ret) {
-    kp.body_cloud.reset(new CloudType);
-    const int m = count(rng);
-    for (int i = 0; i < m; i++) {
-      PointType p;
-      p.x = coord(rng);
-      p.y = coord(rng);
-      p.z = coord(rng);
-      p.intensity = inten(rng);
-      kp.body_cloud->push_back(p);
-    }
-    kp.r_global =
-      (Eigen::AngleAxisd(angle(rng), V3D::UnitZ()) * Eigen::AngleAxisd(tilt(rng), V3D::UnitY()) *
-       Eigen::AngleAxisd(tilt(rng), V3D::UnitX()))
-        .toRotationMatrix();
-    kp.t_global = V3D(pos(rng), pos(rng), tilt(rng));
-  }
-  return ret;
-}
 
 std::string readAll(const fs::path & path)
 {
@@ -85,7 +60,7 @@ protected:
 TEST_F(MapReaderTest, ReadsBackWhatWasWritten)
 {
   std::mt19937 rng(3);
-  const std::vector<KeyPoseWithCloud> written = randomKeyPoses(12, rng);
+  const std::vector<KeyPoseWithCloud> written = randomKeyPoses(12, 1, 500, rng);
   writeKeyframes(m_dir, written, {0});
   EXPECT_FALSE(fs::exists(m_dir / kSessionsFile)) << "one run has no sessions.json";
 
@@ -114,7 +89,7 @@ TEST_F(MapReaderTest, ReadsBackWhatWasWritten)
 TEST_F(MapReaderTest, PosesSurviveARoundTrip)
 {
   std::mt19937 rng(5);
-  writeKeyframes(m_dir, randomKeyPoses(30, rng), {0});
+  writeKeyframes(m_dir, randomKeyPoses(30, 1, 500, rng), {0});
   const SavedMap first = readSavedMap(m_dir);
 
   const fs::path again = m_dir / "again";
@@ -135,7 +110,7 @@ TEST_F(MapReaderTest, PosesSurviveARoundTrip)
 TEST_F(MapReaderTest, SessionsFollowThePoses)
 {
   std::mt19937 rng(7);
-  const std::vector<KeyPoseWithCloud> key_poses = randomKeyPoses(10, rng);
+  const std::vector<KeyPoseWithCloud> key_poses = randomKeyPoses(10, 1, 500, rng);
 
   // Two runs, and a third that banked nothing: left out.
   writeKeyframes(m_dir, key_poses, {0, 6, 10});
@@ -157,7 +132,7 @@ TEST_F(MapReaderTest, SessionsFollowThePoses)
 TEST_F(MapReaderTest, UnusableSessionsAreIgnored)
 {
   std::mt19937 rng(9);
-  writeKeyframes(m_dir, randomKeyPoses(10, rng), {0});
+  writeKeyframes(m_dir, randomKeyPoses(10, 1, 500, rng), {0});
   const char * bad[] = {
     "not json",
     R"({"version": 2, "sessions": [{"first": 0, "count": 10}]})",
@@ -183,14 +158,14 @@ TEST_F(MapReaderTest, RefusesWhatIsNotAWholeMap)
   EXPECT_NE(errorOf(m_dir).find("poses.txt"), std::string::npos);
 
   std::mt19937 rng(11);
-  writeKeyframes(m_dir, randomKeyPoses(5, rng), {0});
+  writeKeyframes(m_dir, randomKeyPoses(5, 1, 500, rng), {0});
   const std::string poses = readAll(m_dir / "poses.txt");
   ASSERT_NO_THROW(readSavedMap(m_dir));
 
   fs::remove(m_dir / "patches" / "3.pcd");
   EXPECT_NE(errorOf(m_dir).find("patches/3.pcd"), std::string::npos);
 
-  writeKeyframes(m_dir, randomKeyPoses(5, rng), {0});
+  writeKeyframes(m_dir, randomKeyPoses(5, 1, 500, rng), {0});
   writeText(m_dir / "poses.txt", poses + "5.pcd 1 2 three 1 0 0 0\n");
   EXPECT_NE(errorOf(m_dir).find("line 6"), std::string::npos);
 

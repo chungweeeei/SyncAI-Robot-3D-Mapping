@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "random_key_poses.h"
 #include "syncai_mapping/pgos/map_writer.h"
 
 using namespace syncai_mapping;  // the pgos types, unqualified as the tests write them
@@ -21,33 +22,7 @@ namespace
 {
 namespace fs = std::filesystem;
 
-std::vector<KeyPoseWithCloud> randomKeyPoses(size_t n, std::mt19937 & rng)
-{
-  std::uniform_real_distribution<float> coord(-20.0f, 20.0f), inten(0.0f, 255.0f);
-  std::uniform_real_distribution<double> angle(-M_PI, M_PI), tilt(-0.1, 0.1), pos(-50.0, 50.0);
-  std::uniform_int_distribution<int> count(0, 3000);
-  std::vector<KeyPoseWithCloud> ret(n);
-  for (KeyPoseWithCloud & kp : ret) {
-    kp.body_cloud.reset(new CloudType);
-    const int m = count(rng);  // 0 included: an empty keyframe must not break the packing
-    for (int i = 0; i < m; i++) {
-      PointType p;
-      p.x = coord(rng);
-      p.y = coord(rng);
-      p.z = coord(rng);
-      p.intensity = inten(rng);
-      kp.body_cloud->push_back(p);
-    }
-    kp.r_global =
-      (Eigen::AngleAxisd(angle(rng), V3D::UnitZ()) * Eigen::AngleAxisd(tilt(rng), V3D::UnitY()) *
-       Eigen::AngleAxisd(tilt(rng), V3D::UnitX()))
-        .toRotationMatrix();
-    kp.t_global = V3D(pos(rng), pos(rng), tilt(rng));
-  }
-  return ret;
-}
-
-// saveMapsCB before writeMergedMapPcd.
+// The reference: every keyframe merged in memory, then saved.
 void writeInMemory(const fs::path & path, const std::vector<KeyPoseWithCloud> & key_poses)
 {
   CloudType::Ptr ret(new CloudType);
@@ -82,7 +57,7 @@ protected:
 TEST_F(MapWriterTest, SameBytesAsInMemoryMerge)
 {
   std::mt19937 rng(3);
-  const std::vector<KeyPoseWithCloud> key_poses = randomKeyPoses(40, rng);
+  const std::vector<KeyPoseWithCloud> key_poses = randomKeyPoses(40, 0, 3000, rng);
   writeInMemory(m_dir / "expected.pcd", key_poses);
   writeMergedMapPcd(m_dir / "map.pcd", key_poses);
 
@@ -105,8 +80,8 @@ TEST_F(MapWriterTest, ReplacesAtomically)
 {
   std::mt19937 rng(5);
   const fs::path map = m_dir / "map.pcd";
-  writeMergedMapPcd(map, randomKeyPoses(5, rng));
-  const std::vector<KeyPoseWithCloud> second = randomKeyPoses(3, rng);
+  writeMergedMapPcd(map, randomKeyPoses(5, 0, 3000, rng));
+  const std::vector<KeyPoseWithCloud> second = randomKeyPoses(3, 0, 3000, rng);
   writeMergedMapPcd(map, second);
   writeInMemory(m_dir / "expected.pcd", second);
   EXPECT_TRUE(readAll(map) == readAll(m_dir / "expected.pcd"));

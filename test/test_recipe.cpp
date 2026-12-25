@@ -22,7 +22,7 @@ namespace dr = syncai_mapping::dynamic_removal;
 namespace recipe = syncai_mapping::dynamic_removal::recipe;
 
 // Every Progress call of a clean of `n` keyframes, in the order clean() makes
-// them (remover.cpp's cleanImpl).
+// them (remover.cpp's Clean::run).
 std::vector<double> fractionsOfAClean(size_t n, bool octomap)
 {
   std::vector<double> ret;

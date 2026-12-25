@@ -22,6 +22,7 @@
 #include "syncai_mapping/dynamic_removal/param_text.hpp"
 #include "syncai_mapping/dynamic_removal/recipe.hpp"
 #include "syncai_mapping/pgo_node.hpp"
+#include "syncai_mapping/pgos/keyframe_stack.h"
 #include "syncai_mapping/pgos/last_pose_file.h"
 #include "syncai_mapping/pgos/map_reader.h"
 #include "syncai_mapping/pgos/map_writer.h"
@@ -40,6 +41,8 @@ std::string parentNamespace(const std::string & ns)
   const auto slash = ns.find_last_of('/');
   return (slash == std::string::npos || slash == 0) ? std::string() : ns.substr(0, slash);
 }
+
+constexpr char kTransitionRunning[] = "A start, resume or reset is already running";
 
 }  // namespace
 
@@ -166,8 +169,6 @@ PGONode::~PGONode()
   }
 }
 
-// ---- The file hand-off: MapCloudHandoff has the files, the publishers are here ----
-
 void PGONode::setupMapCloudDir()
 {
   std::string error;
@@ -187,7 +188,6 @@ void PGONode::setupMapCloudDir()
     m_handoff.dir().c_str());
 }
 
-// Remove every file this node wrote; failures are only logged.
 void PGONode::clearMapCloudDir()
 {
   for (const std::string & failure : m_handoff.clear()) {
@@ -205,7 +205,6 @@ void PGONode::publishMapCloudNotice(
   m_map_cloud_file_pub->publish(msg);
 }
 
-// False (logged) on any failure, never a throw: it runs on the merge worker.
 bool PGONode::writeMapCloudFile(const CloudType & cloud, const std::filesystem::path & final_path)
 {
   std::string error;
@@ -235,6 +234,10 @@ void PGONode::writeAndAnnounceMapCloud(
 // below for that reason. Read once: `ros2 param set` after startup changes nothing.
 void PGONode::loadParameters()
 {
+  auto declare = [this](const std::string & name, auto & field) {
+    field = this->declare_parameter(name, field);
+  };
+
   // Absolute names under the parent namespace (pointlio is our sibling; empty for a bare run).
   // body_cloud_dense: clean_map needs the density to tell people from structure.
   const std::string robot_ns = parentNamespace(this->get_namespace());
@@ -245,39 +248,24 @@ void PGONode::loadParameters()
   // are not namespaced by ROS, so the prefix is spelt out (no leading slash).
   m_node_config.local_frame =
     robot_ns.empty() ? "pointlio_odom" : robot_ns.substr(1) + "/pointlio_odom";
-  m_node_config.map_cloud_dir =
-    this->declare_parameter("map_cloud_dir", m_node_config.map_cloud_dir);
-  m_node_config.map_cloud_resolution =
-    this->declare_parameter("map_cloud_resolution", m_node_config.map_cloud_resolution);
-  m_node_config.map_cloud_pub_period =
-    this->declare_parameter("map_cloud_pub_period", m_node_config.map_cloud_pub_period);
-  m_node_config.start_on_launch =
-    this->declare_parameter("start_on_launch", m_node_config.start_on_launch);
+  declare("map_cloud_dir", m_node_config.map_cloud_dir);
+  declare("map_cloud_resolution", m_node_config.map_cloud_resolution);
+  declare("map_cloud_pub_period", m_node_config.map_cloud_pub_period);
+  declare("start_on_launch", m_node_config.start_on_launch);
 
   // PoseGraphOptimizerConfig. The params file must match each key's type: `10` for a double key
   // (or `5.0` for an int one) throws InvalidParameterTypeException at startup.
-  m_pgo_config.keyframe_delta_deg =
-    this->declare_parameter("keyframe_delta_deg", m_pgo_config.keyframe_delta_deg);
-  m_pgo_config.keyframe_delta_m =
-    this->declare_parameter("keyframe_delta_m", m_pgo_config.keyframe_delta_m);
-  m_pgo_config.loop_search_radius =
-    this->declare_parameter("loop_search_radius", m_pgo_config.loop_search_radius);
-  m_pgo_config.loop_time_tresh =
-    this->declare_parameter("loop_time_tresh", m_pgo_config.loop_time_tresh);
-  m_pgo_config.loop_score_tresh =
-    this->declare_parameter("loop_score_tresh", m_pgo_config.loop_score_tresh);
-  m_pgo_config.loop_gicp_max_corr_dist =
-    this->declare_parameter("loop_gicp_max_corr_dist", m_pgo_config.loop_gicp_max_corr_dist);
-  m_pgo_config.loop_gicp_num_threads =
-    this->declare_parameter("loop_gicp_num_threads", m_pgo_config.loop_gicp_num_threads);
-  m_pgo_config.loop_gicp_num_neighbors =
-    this->declare_parameter("loop_gicp_num_neighbors", m_pgo_config.loop_gicp_num_neighbors);
-  m_pgo_config.loop_noise_yaw_sigma_deg =
-    this->declare_parameter("loop_noise_yaw_sigma_deg", m_pgo_config.loop_noise_yaw_sigma_deg);
-  m_pgo_config.loop_noise_xy_sigma_m =
-    this->declare_parameter("loop_noise_xy_sigma_m", m_pgo_config.loop_noise_xy_sigma_m);
-  m_pgo_config.keyframe_tilt_sigma_deg =
-    this->declare_parameter("keyframe_tilt_sigma_deg", m_pgo_config.keyframe_tilt_sigma_deg);
+  declare("keyframe_delta_deg", m_pgo_config.keyframe_delta_deg);
+  declare("keyframe_delta_m", m_pgo_config.keyframe_delta_m);
+  declare("loop_search_radius", m_pgo_config.loop_search_radius);
+  declare("loop_time_tresh", m_pgo_config.loop_time_tresh);
+  declare("loop_score_tresh", m_pgo_config.loop_score_tresh);
+  declare("loop_gicp_max_corr_dist", m_pgo_config.loop_gicp_max_corr_dist);
+  declare("loop_gicp_num_threads", m_pgo_config.loop_gicp_num_threads);
+  declare("loop_gicp_num_neighbors", m_pgo_config.loop_gicp_num_neighbors);
+  declare("loop_noise_yaw_sigma_deg", m_pgo_config.loop_noise_yaw_sigma_deg);
+  declare("loop_noise_xy_sigma_m", m_pgo_config.loop_noise_xy_sigma_m);
+  declare("keyframe_tilt_sigma_deg", m_pgo_config.keyframe_tilt_sigma_deg);
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode] loop verification: gicp, max corr dist %.2f m, fitness gate %.3f, planar loop "
@@ -289,14 +277,10 @@ void PGONode::loadParameters()
     m_pgo_config.loop_noise_yaw_sigma_deg > 0.0 ? "" : " (<= 0: variance = fitness)",
     m_pgo_config.keyframe_tilt_sigma_deg,
     m_pgo_config.keyframe_tilt_sigma_deg > 0.0 ? "" : " (<= 0: off)");
-  m_pgo_config.loop_submap_half_range =
-    this->declare_parameter("loop_submap_half_range", m_pgo_config.loop_submap_half_range);
-  m_pgo_config.loop_submap_resolution =
-    this->declare_parameter("loop_submap_resolution", m_pgo_config.loop_submap_resolution);
-  m_pgo_config.loop_search_period =
-    this->declare_parameter("loop_search_period", m_pgo_config.loop_search_period);
-  m_pgo_config.loop_robust_kernel =
-    this->declare_parameter("loop_robust_kernel", m_pgo_config.loop_robust_kernel);
+  declare("loop_submap_half_range", m_pgo_config.loop_submap_half_range);
+  declare("loop_submap_resolution", m_pgo_config.loop_submap_resolution);
+  declare("loop_search_period", m_pgo_config.loop_search_period);
+  declare("loop_robust_kernel", m_pgo_config.loop_robust_kernel);
   if (
     m_pgo_config.loop_robust_kernel != "huber" && m_pgo_config.loop_robust_kernel != "cauchy" &&
     m_pgo_config.loop_robust_kernel != "none") {
@@ -306,28 +290,17 @@ void PGONode::loadParameters()
       m_pgo_config.loop_robust_kernel.c_str());
     m_pgo_config.loop_robust_kernel = "none";
   }
-  m_pgo_config.loop_robust_kernel_scale =
-    this->declare_parameter("loop_robust_kernel_scale", m_pgo_config.loop_robust_kernel_scale);
-  m_pgo_config.loop_inlier_dist =
-    this->declare_parameter("loop_inlier_dist", m_pgo_config.loop_inlier_dist);
-  m_pgo_config.loop_min_overlap_ratio =
-    this->declare_parameter("loop_min_overlap_ratio", m_pgo_config.loop_min_overlap_ratio);
-  m_pgo_config.loop_min_inlier_ratio =
-    this->declare_parameter("loop_min_inlier_ratio", m_pgo_config.loop_min_inlier_ratio);
-  m_pgo_config.loop_min_xy_info_ratio =
-    this->declare_parameter("loop_min_xy_info_ratio", m_pgo_config.loop_min_xy_info_ratio);
-  m_pgo_config.loop_max_drift_ratio =
-    this->declare_parameter("loop_max_drift_ratio", m_pgo_config.loop_max_drift_ratio);
-  m_pgo_config.loop_radius_drift_scaled =
-    this->declare_parameter("loop_radius_drift_scaled", m_pgo_config.loop_radius_drift_scaled);
-  m_pgo_config.loop_max_candidates =
-    this->declare_parameter("loop_max_candidates", m_pgo_config.loop_max_candidates);
-  m_pgo_config.loop_sc_enabled =
-    this->declare_parameter("loop_sc_enabled", m_pgo_config.loop_sc_enabled);
-  m_pgo_config.loop_sc_max_range =
-    this->declare_parameter("loop_sc_max_range", m_pgo_config.loop_sc_max_range);
-  m_pgo_config.loop_sc_dist_tresh =
-    this->declare_parameter("loop_sc_dist_tresh", m_pgo_config.loop_sc_dist_tresh);
+  declare("loop_robust_kernel_scale", m_pgo_config.loop_robust_kernel_scale);
+  declare("loop_inlier_dist", m_pgo_config.loop_inlier_dist);
+  declare("loop_min_overlap_ratio", m_pgo_config.loop_min_overlap_ratio);
+  declare("loop_min_inlier_ratio", m_pgo_config.loop_min_inlier_ratio);
+  declare("loop_min_xy_info_ratio", m_pgo_config.loop_min_xy_info_ratio);
+  declare("loop_max_drift_ratio", m_pgo_config.loop_max_drift_ratio);
+  declare("loop_radius_drift_scaled", m_pgo_config.loop_radius_drift_scaled);
+  declare("loop_max_candidates", m_pgo_config.loop_max_candidates);
+  declare("loop_sc_enabled", m_pgo_config.loop_sc_enabled);
+  declare("loop_sc_max_range", m_pgo_config.loop_sc_max_range);
+  declare("loop_sc_dist_tresh", m_pgo_config.loop_sc_dist_tresh);
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode] loop gates: overlap >= %.2f, inlier ratio (< %.2f m) >= %.2f, xy info ratio >= "
@@ -346,28 +319,17 @@ void PGONode::loadParameters()
   // resume_mapping. Ints: align_scans, align_skip_scans, max_registrations; the rest doubles.
   // The alignment registers with the loops' GICP settings, voxel and distances, so the two are
   // tuned as one; its inlier gate is its own (stricter, see SessionAlignerConfig).
-  m_pgo_config.resume_anchor_xy_sigma_m =
-    this->declare_parameter("resume_anchor_xy_sigma_m", m_pgo_config.resume_anchor_xy_sigma_m);
-  m_pgo_config.resume_anchor_yaw_sigma_deg = this->declare_parameter(
-    "resume_anchor_yaw_sigma_deg", m_pgo_config.resume_anchor_yaw_sigma_deg);
-  m_pgo_config.resume_anchor_z_sigma_m =
-    this->declare_parameter("resume_anchor_z_sigma_m", m_pgo_config.resume_anchor_z_sigma_m);
-  m_pgo_config.resume_loop_z_sigma_m =
-    this->declare_parameter("resume_loop_z_sigma_m", m_pgo_config.resume_loop_z_sigma_m);
-  m_node_config.resume_align_scans =
-    this->declare_parameter("resume_align_scans", m_node_config.resume_align_scans);
-  m_node_config.resume_align_skip_scans =
-    this->declare_parameter("resume_align_skip_scans", m_node_config.resume_align_skip_scans);
-  m_node_config.resume_align_timeout_sec =
-    this->declare_parameter("resume_align_timeout_sec", m_node_config.resume_align_timeout_sec);
-  m_node_config.resume_use_last_pose =
-    this->declare_parameter("resume_use_last_pose", m_node_config.resume_use_last_pose);
-  m_node_config.resume_last_pose_file =
-    this->declare_parameter("resume_last_pose_file", m_node_config.resume_last_pose_file);
-  m_node_config.resume_last_pose_radius_m =
-    this->declare_parameter("resume_last_pose_radius_m", m_node_config.resume_last_pose_radius_m);
-  m_node_config.resume_last_pose_yaw_deg =
-    this->declare_parameter("resume_last_pose_yaw_deg", m_node_config.resume_last_pose_yaw_deg);
+  declare("resume_anchor_xy_sigma_m", m_pgo_config.resume_anchor_xy_sigma_m);
+  declare("resume_anchor_yaw_sigma_deg", m_pgo_config.resume_anchor_yaw_sigma_deg);
+  declare("resume_anchor_z_sigma_m", m_pgo_config.resume_anchor_z_sigma_m);
+  declare("resume_loop_z_sigma_m", m_pgo_config.resume_loop_z_sigma_m);
+  declare("resume_align_scans", m_node_config.resume_align_scans);
+  declare("resume_align_skip_scans", m_node_config.resume_align_skip_scans);
+  declare("resume_align_timeout_sec", m_node_config.resume_align_timeout_sec);
+  declare("resume_use_last_pose", m_node_config.resume_use_last_pose);
+  declare("resume_last_pose_file", m_node_config.resume_last_pose_file);
+  declare("resume_last_pose_radius_m", m_node_config.resume_last_pose_radius_m);
+  declare("resume_last_pose_yaw_deg", m_node_config.resume_last_pose_yaw_deg);
   if (m_node_config.resume_use_last_pose && !m_node_config.resume_last_pose_file.empty()) {
     RCLCPP_INFO(
       this->get_logger(),
@@ -386,23 +348,21 @@ void PGONode::loadParameters()
   ra.gicp_num_threads = m_pgo_config.loop_gicp_num_threads;
   ra.gicp_num_neighbors = m_pgo_config.loop_gicp_num_neighbors;
   // The loops' gates, with the alignment's own inlier ratio (SessionAlignerConfig's default).
-  const double resume_min_inlier_ratio = ra.gates.min_inlier_ratio;
+  const double min_inlier_ratio = ra.gates.min_inlier_ratio;
   ra.gates = m_pgo_config.loopGates();
-  ra.gates.min_inlier_ratio =
-    this->declare_parameter("resume_min_inlier_ratio", resume_min_inlier_ratio);
-  ra.min_source_inlier_ratio =
-    this->declare_parameter("resume_min_scan_inlier_ratio", ra.min_source_inlier_ratio);
-  ra.max_tilt_deg = this->declare_parameter("resume_max_tilt_deg", ra.max_tilt_deg);
-  ra.target_radius = this->declare_parameter("resume_target_radius_m", ra.target_radius);
-  ra.target_z_band = this->declare_parameter("resume_target_z_band_m", ra.target_z_band);
-  ra.hint_radius = this->declare_parameter("resume_hint_radius_m", ra.hint_radius);
-  ra.hint_yaw_deg = this->declare_parameter("resume_hint_yaw_deg", ra.hint_yaw_deg);
-  ra.candidate_spacing =
-    this->declare_parameter("resume_candidate_spacing_m", ra.candidate_spacing);
-  ra.yaw_step_deg = this->declare_parameter("resume_yaw_step_deg", ra.yaw_step_deg);
-  ra.max_registrations = this->declare_parameter("resume_max_registrations", ra.max_registrations);
-  ra.ambiguity_ratio = this->declare_parameter("resume_ambiguity_ratio", ra.ambiguity_ratio);
-  ra.timeout_sec = this->declare_parameter("resume_search_timeout_sec", ra.timeout_sec);
+  ra.gates.min_inlier_ratio = min_inlier_ratio;
+  declare("resume_min_inlier_ratio", ra.gates.min_inlier_ratio);
+  declare("resume_min_scan_inlier_ratio", ra.min_source_inlier_ratio);
+  declare("resume_max_tilt_deg", ra.max_tilt_deg);
+  declare("resume_target_radius_m", ra.target_radius);
+  declare("resume_target_z_band_m", ra.target_z_band);
+  declare("resume_hint_radius_m", ra.hint_radius);
+  declare("resume_hint_yaw_deg", ra.hint_yaw_deg);
+  declare("resume_candidate_spacing_m", ra.candidate_spacing);
+  declare("resume_yaw_step_deg", ra.yaw_step_deg);
+  declare("resume_max_registrations", ra.max_registrations);
+  declare("resume_ambiguity_ratio", ra.ambiguity_ratio);
+  declare("resume_search_timeout_sec", ra.timeout_sec);
   RCLCPP_INFO(
     this->get_logger(),
     "[PGONode] resume_mapping: %d scans after skipping %d (wait <= %.0f s) | inlier ratio >= "
@@ -420,16 +380,13 @@ void PGONode::loadParameters()
   // Post-save cleaning: passed on clean_map's command line and recorded in the sidecar. Ints:
   // nice, sparse_min_hits, dynamic_min_miss; bools: enabled, clip_below_floor, octomap; the rest
   // doubles (dynamic_removal::Params' own types).
-  m_node_config.map_clean_enabled =
-    this->declare_parameter("map_clean_enabled", m_node_config.map_clean_enabled);
-  m_node_config.map_clean_nice =
-    this->declare_parameter("map_clean_nice", m_node_config.map_clean_nice);
+  declare("map_clean_enabled", m_node_config.map_clean_enabled);
+  declare("map_clean_nice", m_node_config.map_clean_nice);
   // map_clean_<key> for every field of dynamic_removal::Params, each of its own type.
   auto & mc = m_node_config.map_clean;
   for (const dynamic_removal::ParamField & f : dynamic_removal::kParamFields) {
     const std::string name = std::string("map_clean_") + f.key;
-    std::visit(
-      [&](auto member) { mc.*member = this->declare_parameter(name, mc.*member); }, f.member);
+    std::visit([&](auto member) { declare(name, mc.*member); }, f.member);
   }
   // The robot's body has no default (dynamic_removal::Params): a node that came up without its
   // model's params file would clean every map around another robot's floor, and place a resume
@@ -491,7 +448,10 @@ void PGONode::syncCB(
   const uint8_t phase = m_state.phase.load();
   if (phase != syncai_common::msg::MappingStatus::MAPPING) {
     if (phase == syncai_common::msg::MappingStatus::IDLE) {
-      sendIdentityTF(cloud_msg->header.stamp);
+      // A fresh optimizer's offset, so the first keyframe after a start causes no jump (after a
+      // resume it jumps once, to where the alignment put the run). Not read from m_pgo, which a
+      // start may be replacing on another thread.
+      broadcastTF(cloud_msg->header.stamp, M3D::Identity(), V3D::Zero());
     } else if (m_state.collecting.load() && pair.pose.second > m_state.collect_after_time.load()) {
       decode();
       std::lock_guard<std::mutex> lock(m_state.message_mutex);
@@ -522,36 +482,21 @@ void PGONode::syncCB(
   m_state.latest_pair = std::move(pair);
 }
 
-void PGONode::sendBroadCastTF(builtin_interfaces::msg::Time & time)
+void PGONode::broadcastTF(const builtin_interfaces::msg::Time & time, const M3D & r, const V3D & t)
 {
-  geometry_msgs::msg::TransformStamped transformStamped;
-  transformStamped.header.frame_id = m_node_config.map_frame;
-  transformStamped.child_frame_id = m_node_config.local_frame;
-  transformStamped.header.stamp = time;
-  Eigen::Quaterniond q(m_pgo->offsetR());
-  V3D t = m_pgo->offsetT();
-  transformStamped.transform.translation.x = t.x();
-  transformStamped.transform.translation.y = t.y();
-  transformStamped.transform.translation.z = t.z();
-  transformStamped.transform.rotation.x = q.x();
-  transformStamped.transform.rotation.y = q.y();
-  transformStamped.transform.rotation.z = q.z();
-  transformStamped.transform.rotation.w = q.w();
-  m_tf_broadcaster->sendTransform(transformStamped);
-}
-
-// Identity is a fresh optimizer's offset, so the first keyframe after a Start causes no jump.
-// (After a resume it does jump, once, to where the alignment put the run in the saved map: that
-// is the resume.) No m_pgo access: this runs on the intake thread while a Start may be replacing
-// m_pgo.
-void PGONode::sendIdentityTF(const builtin_interfaces::msg::Time & time)
-{
-  geometry_msgs::msg::TransformStamped transformStamped;
-  transformStamped.header.frame_id = m_node_config.map_frame;
-  transformStamped.child_frame_id = m_node_config.local_frame;
-  transformStamped.header.stamp = time;
-  transformStamped.transform.rotation.w = 1.0;
-  m_tf_broadcaster->sendTransform(transformStamped);
+  const Eigen::Quaterniond q(r);
+  geometry_msgs::msg::TransformStamped tf;
+  tf.header.frame_id = m_node_config.map_frame;
+  tf.child_frame_id = m_node_config.local_frame;
+  tf.header.stamp = time;
+  tf.transform.translation.x = t.x();
+  tf.transform.translation.y = t.y();
+  tf.transform.translation.z = t.z();
+  tf.transform.rotation.x = q.x();
+  tf.transform.rotation.y = q.y();
+  tf.transform.rotation.z = q.z();
+  tf.transform.rotation.w = q.w();
+  m_tf_broadcaster->sendTransform(tf);
 }
 
 void PGONode::publishStatus()
@@ -571,65 +516,65 @@ void PGONode::statusTimerCB()
   reapMapCleans();
 }
 
-void PGONode::publishLoopMarkers(builtin_interfaces::msg::Time & time)
+void PGONode::publishLoopMarkers(const builtin_interfaces::msg::Time & time)
 {
+  using visualization_msgs::msg::Marker;
   if (m_loop_marker_pub->get_subscription_count() == 0) return;
-  if (m_pgo->historyPairs().size() == 0) return;
+  if (m_pgo->historyPairs().empty()) return;
 
-  visualization_msgs::msg::MarkerArray marker_array;
-  visualization_msgs::msg::Marker nodes_marker;
-  visualization_msgs::msg::Marker edges_marker;
-  nodes_marker.header.frame_id = m_node_config.map_frame;
-  nodes_marker.header.stamp = time;
-  nodes_marker.ns = "pgo_nodes";
-  nodes_marker.id = 0;
-  nodes_marker.type = visualization_msgs::msg::Marker::SPHERE_LIST;
-  nodes_marker.action = visualization_msgs::msg::Marker::ADD;
-  nodes_marker.pose.orientation.w = 1.0;
-  nodes_marker.scale.x = 0.3;
-  nodes_marker.scale.y = 0.3;
-  nodes_marker.scale.z = 0.3;
-  nodes_marker.color.r = 1.0;
-  nodes_marker.color.g = 0.8;
-  nodes_marker.color.b = 0.0;
-  nodes_marker.color.a = 1.0;
-
-  edges_marker.header.frame_id = m_node_config.map_frame;
-  edges_marker.header.stamp = time;
-  edges_marker.ns = "pgo_edges";
-  edges_marker.id = 1;
-  edges_marker.type = visualization_msgs::msg::Marker::LINE_LIST;
-  edges_marker.action = visualization_msgs::msg::Marker::ADD;
-  edges_marker.pose.orientation.w = 1.0;
-  edges_marker.scale.x = 0.1;
-  edges_marker.color.r = 0.0;
-  edges_marker.color.g = 0.8;
-  edges_marker.color.b = 0.0;
-  edges_marker.color.a = 1.0;
-
-  const std::vector<KeyPoseWithCloud> & poses = m_pgo->keyPoses();
-  const std::vector<std::pair<size_t, size_t>> & pairs = m_pgo->historyPairs();
-  for (size_t i = 0; i < pairs.size(); i++) {
-    size_t i1 = pairs[i].first;
-    size_t i2 = pairs[i].second;
-    geometry_msgs::msg::Point p1, p2;
-    p1.x = poses[i1].t_global.x();
-    p1.y = poses[i1].t_global.y();
-    p1.z = poses[i1].t_global.z();
-
-    p2.x = poses[i2].t_global.x();
-    p2.y = poses[i2].t_global.y();
-    p2.z = poses[i2].t_global.z();
-
-    nodes_marker.points.push_back(p1);
-    nodes_marker.points.push_back(p2);
-    edges_marker.points.push_back(p1);
-    edges_marker.points.push_back(p2);
+  auto makeMarker = [&](const char * ns, int id, int type, double scale, double red) {
+    Marker marker;
+    marker.header.frame_id = m_node_config.map_frame;
+    marker.header.stamp = time;
+    marker.ns = ns;
+    marker.id = id;
+    marker.type = type;
+    marker.action = Marker::ADD;
+    marker.pose.orientation.w = 1.0;
+    marker.scale.x = marker.scale.y = marker.scale.z = scale;
+    marker.color.r = red;
+    marker.color.g = 0.8;
+    marker.color.a = 1.0;
+    return marker;
+  };
+  Marker nodes = makeMarker("pgo_nodes", 0, Marker::SPHERE_LIST, 0.3, 1.0);
+  Marker edges = makeMarker("pgo_edges", 1, Marker::LINE_LIST, 0.1, 0.0);
+  edges.scale.y = edges.scale.z = 0.0;  // a line list has a width only
+  for (const auto & [target, source] : m_pgo->historyPairs()) {
+    for (const size_t i : {target, source}) {
+      const V3D & t = m_pgo->keyPoses()[i].t_global;
+      geometry_msgs::msg::Point p;
+      p.x = t.x();
+      p.y = t.y();
+      p.z = t.z();
+      nodes.points.push_back(p);
+      edges.points.push_back(p);
+    }
   }
-
-  marker_array.markers.push_back(nodes_marker);
-  marker_array.markers.push_back(edges_marker);
+  visualization_msgs::msg::MarkerArray marker_array;
+  marker_array.markers = {nodes, edges};
   m_loop_marker_pub->publish(marker_array);
+}
+
+std::optional<V3D> PGONode::ahrsUpAt(const PoseWithTime & pose)
+{
+  V3D sum = V3D::Zero();
+  {
+    std::lock_guard<std::mutex> lock(m_ahrs_mutex);
+    for (const auto & [t, up] : m_ahrs)
+      if (std::abs(t - pose.second) < 0.05) sum += up;
+  }
+  if (sum.norm() <= 0.5) {
+    RCLCPP_WARN(get_logger(), "[PGONode][ahrs] no AHRS sample within 50 ms of %.2f", pose.second);
+    return std::nullopt;
+  }
+  const V3D up = sum.normalized();
+  const V3D lio = pose.r.transpose() * V3D::UnitZ();
+  if (m_ahrs_keyframes++ % 50 == 0)
+    RCLCPP_INFO(
+      get_logger(), "[PGONode][ahrs] keyframe at %.2f: LIO up %.2f deg off the AHRS's", pose.second,
+      std::acos(std::min(1.0, lio.dot(up))) * 180.0 / M_PI);
+  return up;
 }
 
 void PGONode::timerCB()
@@ -651,7 +596,7 @@ void PGONode::timerCB()
 
   // Not a keyframe: broadcast the TF only; the cloud is never decoded.
   if (!m_pgo->isKeyPose(pair.pose)) {
-    sendBroadCastTF(cur_time);
+    broadcastTF(cur_time, m_pgo->offsetR(), m_pgo->offsetT());
     return;
   }
 
@@ -660,27 +605,7 @@ void PGONode::timerCB()
   cp.cloud = CloudType::Ptr(new CloudType);
   pcl::fromROSMsg(*pair.cloud_msg, *cp.cloud);
   pair.cloud_msg.reset();
-  if (m_ahrs_sub) {
-    // The mean AHRS up within 50 ms of the keyframe; none = the LIO's own, as without the topic.
-    Eigen::Vector3d sum = Eigen::Vector3d::Zero();
-    {
-      std::lock_guard<std::mutex> lock(m_ahrs_mutex);
-      for (const auto & [t, u] : m_ahrs)
-        if (std::abs(t - cp.pose.second) < 0.05) sum += u;
-    }
-    const Eigen::Vector3d lio = cp.pose.r.transpose() * Eigen::Vector3d::UnitZ();
-    static int n = 0;
-    if (sum.norm() > 0.5) {
-      cp.up_ext = sum.normalized();
-      if (n++ % 50 == 0)
-        RCLCPP_INFO(
-          get_logger(), "[PGONode][ahrs] keyframe at %.2f: LIO up %.2f deg off the AHRS's",
-          cp.pose.second, std::acos(std::min(1.0, lio.dot(*cp.up_ext))) * 180.0 / M_PI);
-    } else {
-      RCLCPP_WARN(
-        get_logger(), "[PGONode][ahrs] no AHRS sample within 50 ms of %.2f", cp.pose.second);
-    }
-  }
+  if (m_ahrs_sub) cp.up_ext = ahrsUpAt(cp.pose);
   // Re-runs isKeyPose(), which cannot change in between: we hold m_pgo_mutex.
   if (m_pgo->addKeyPose(cp) && m_node_config.map_cloud_resolution > 0) {
     // The live merge's input, made here once rather than per merge (see preview_cloud).
@@ -699,7 +624,8 @@ void PGONode::timerCB()
       "xy info %.3f correction %.2f / %.2f m | %s%s",
       c.target_id, c.source_id,
       c.scan_context ? "scan context" : (c.coarse ? "radius (coarse)" : "radius"), sc,
-      c.overlap_ratio, c.inlier_ratio, c.fitness, c.xy_info_ratio, c.correction_m, c.allowed_m,
+      c.registration.overlap_ratio, c.registration.inlier_ratio, c.registration.fitness,
+      c.registration.xy_info_ratio, c.correction_m, c.allowed_m,
       c.accepted ? "passed" : "rejected: ", c.reject_reason);
   }
 
@@ -751,7 +677,7 @@ void PGONode::timerCB()
       m_pgo->lastLoopIterations());
   }
 
-  sendBroadCastTF(cur_time);
+  broadcastTF(cur_time, m_pgo->offsetR(), m_pgo->offsetT());
 
   publishLoopMarkers(cur_time);
 
@@ -759,7 +685,7 @@ void PGONode::timerCB()
   publishMapCloud(cur_time);
 }
 
-void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
+void PGONode::publishMapCloud(const builtin_interfaces::msg::Time & time)
 {
   // With nobody on either output (backend: file notice; rviz: PointCloud2) the merge is waste.
   const bool want_msg = m_map_cloud_pub->get_subscription_count() > 0;
@@ -779,7 +705,7 @@ void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
   if (m_map_cloud_thread.joinable()) m_map_cloud_thread.join();
 
   // Snapshot by value under m_pgo_mutex. Cloud Ptrs are shared safely: a keyframe's cloud is
-  // never written after insertion. (Not getSubMap(), which reads keyPoses live.)
+  // never written after insertion.
   std::vector<KeyPoseWithCloud> snapshot = m_pgo->keyPoses();
   const size_t prior_count = m_pgo->priorCount();
   const uint64_t seq = ++m_map_cloud_seq;
@@ -790,40 +716,17 @@ void PGONode::publishMapCloud(builtin_interfaces::msg::Time & time)
 // Runs on m_map_cloud_thread: late in a run this takes hundreds of ms, and the timer's TF
 // broadcast must not gap for that long.
 //
-// A resumed run is handed off in two halves: the saved map (the first prior_count keyframes) and
-// what this run added. The console draws them apart, so an operator can see what the run has
-// covered and catch a resume that landed off the saved map, as a wall drawn twice. The saved
-// half is merged and written once per run: its keyframes are frozen, so it cannot change, and a
-// large saved map is then not re-sent with every keyframe. rviz's PointCloud2 stays whole.
+// A resumed run is handed off in two halves, the saved map (the first prior_count keyframes) and
+// what this run added, which the console draws apart. The saved half is merged and written once
+// per run, as its keyframes are frozen. rviz's PointCloud2 stays whole.
 void PGONode::mergeAndPublishMapCloud(
   std::vector<KeyPoseWithCloud> snapshot, size_t prior_count, builtin_interfaces::msg::Time time,
   uint64_t seq)
 {
-  // Stacked from the per-keyframe previews, already at map_cloud_resolution, and re-voxelised
-  // whenever the stack passes kMergeVoxelEvery points: the merge stays the size of the place, not
-  // of the run (stacking the dense keyframes first is a second full copy of the run every
-  // map_cloud_pub_period, overlapping a save's). A voxel of voxels is not bit-identical to one
-  // pass over the dense clouds (the centroids shift by a fraction of a voxel); it is a preview.
-  constexpr size_t kMergeVoxelEvery = 2'000'000;
-  const double res = m_node_config.map_cloud_resolution;
-
   auto mergeKeyframes = [&](size_t begin, size_t end) {
-    CloudType::Ptr merged(new CloudType);
-    CloudType world_cloud;
-    size_t since_voxel = 0;
-    for (size_t i = begin; i < end; i++) {
-      const KeyPoseWithCloud & kp = snapshot[i];
-      const CloudType::Ptr & src = kp.preview_cloud ? kp.preview_cloud : kp.body_cloud;
-      pcl::transformPointCloud(*src, world_cloud, kp.t_global, Eigen::Quaterniond(kp.r_global));
-      *merged += world_cloud;
-      since_voxel += world_cloud.size();
-      if (res > 0 && since_voxel >= kMergeVoxelEvery) {
-        merged = voxelized(merged, res);
-        since_voxel = 0;
-      }
-    }
-    if (res > 0 && since_voxel > 0) merged = voxelized(merged, res);
-    return merged;
+    KeyframeStack stack(m_node_config.map_cloud_resolution);
+    for (size_t i = begin; i < end; i++) stack.add(snapshot[i]);
+    return stack.take();
   };
 
   const size_t prior = std::min(prior_count, snapshot.size());
@@ -833,17 +736,11 @@ void PGONode::mergeAndPublishMapCloud(
   // Already in the map frame. Subscriber counts re-read so a reader that left mid-merge costs
   // nothing.
   if (m_map_cloud_pub->get_subscription_count() > 0) {
-    sensor_msgs::msg::PointCloud2 msg;
     if (m_prior_merged) {
-      CloudType whole = *m_prior_merged;
-      whole += *merged;
-      pcl::toROSMsg(whole, msg);
+      publishMapCloudMsg(*m_prior_merged + *merged, time);
     } else {
-      pcl::toROSMsg(*merged, msg);
+      publishMapCloudMsg(*merged, time);
     }
-    msg.header.frame_id = m_node_config.map_frame;
-    msg.header.stamp = time;
-    m_map_cloud_pub->publish(msg);
   }
   if (m_handoff.ok() && m_map_cloud_file_pub->get_subscription_count() > 0) {
     // Once per run (MapCloudHandoff::priorPath); a failed write is tried again by the next merge.
@@ -861,6 +758,16 @@ void PGONode::mergeAndPublishMapCloud(
   m_map_cloud_busy.store(false);
 }
 
+void PGONode::publishMapCloudMsg(
+  const CloudType & cloud, const builtin_interfaces::msg::Time & time)
+{
+  sensor_msgs::msg::PointCloud2 msg;
+  pcl::toROSMsg(cloud, msg);
+  msg.header.frame_id = m_node_config.map_frame;
+  msg.header.stamp = time;
+  m_map_cloud_pub->publish(msg);
+}
+
 // Tell every consumer the map is gone. UNGATED, unlike the normal path: it is tiny, and a late
 // subscriber must not keep showing the discarded map.
 //
@@ -868,13 +775,7 @@ void PGONode::mergeAndPublishMapCloud(
 // The empty notice goes out BEFORE the files are removed and replaces the latched one.
 void PGONode::publishEmptyMapCloud(const builtin_interfaces::msg::Time & time)
 {
-  CloudType empty;
-  sensor_msgs::msg::PointCloud2 msg;
-  pcl::toROSMsg(empty, msg);
-  msg.header.frame_id = m_node_config.map_frame;
-  msg.header.stamp = time;
-  m_map_cloud_pub->publish(msg);
-
+  publishMapCloudMsg(CloudType(), time);
   publishMapCloudNotice(++m_map_cloud_seq, "", 0, "", 0, time);
   clearMapCloudDir();
 }
@@ -978,57 +879,54 @@ bool PGONode::RunTransition::pause(uint8_t required)
 
 // Ordered so the only fallible step runs before anything is destroyed; every failure exits
 // through the RunTransition that restores the previous phase, so there is no half-reset.
-bool PGONode::beginRun(
-  bool reset_lio, uint8_t required_phase, std::string & message, double & last_odom_time,
-  uint32_t & dropped, uint32_t & unloaded)
+PGONode::RunChange PGONode::beginRun(bool reset_lio, uint8_t required_phase)
 {
   using syncai_common::msg::MappingStatus;
   const bool is_start = required_phase == MappingStatus::IDLE;
   const char * tag = is_start ? "startMappingCB" : "resetMappingCB";
   const char * kept = is_start ? "nothing started" : "map kept";
-  last_odom_time = 0.0;
-  dropped = 0;
-  unloaded = 0;
+  RunChange change;
 
   // ---- Phase 1: pause. ----
   //
   // RESETTING keeps the odometry discontinuity out of the graph: no sleep or slack window needed.
   RunTransition transition(*this);
   if (!transition.claimed()) {
-    message = "A start, resume or reset is already running";
-    return false;
+    change.message = kTransitionRunning;
+    return change;
   }
   if (!transition.pause(required_phase)) {
-    message = is_start
-                ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
-                : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
-    return false;
+    change.message =
+      is_start ? "Already mapping: use reset_mapping to start over, or save_maps to finish."
+               : "Not mapping (idle): nothing to discard. Call start_mapping to begin a run.";
+    return change;
   }
 
   // ---- Phase 2: reset the front end. The only fallible step. ----
   //
   // Outside m_pgo_mutex: it blocks for seconds, which would stall the timer's TF broadcast.
-  if (reset_lio && !resetLio(tag, kept, message, last_odom_time)) return false;
+  if (reset_lio && !resetLio(tag, kept, change.message, change.last_odom_time)) return change;
 
   // ---- Phase 3: rebuild the graph. Nothing below can fail. ----
   builtin_interfaces::msg::Time now = this->get_clock()->now();
   {
     std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
     // A resumed run's saved keyframes are not lost with it: they are the map on disk.
-    unloaded = static_cast<uint32_t>(m_pgo->priorCount());
-    dropped = static_cast<uint32_t>(m_pgo->keyPoses().size()) - unloaded;
+    change.unloaded = static_cast<uint32_t>(m_pgo->priorCount());
+    change.dropped = static_cast<uint32_t>(m_pgo->keyPoses().size()) - change.unloaded;
     stopRunLocked(now);
     // The new run's boundary: pointlio's reported stamp with a LIO reset; otherwise the last
     // pair seen for a start, and 0.0 for a reset (held pairs pass, as replays expect).
     m_state.accept_after_time.store(
-      reset_lio ? last_odom_time : (is_start ? m_state.last_seen_time.load() : 0.0));
+      reset_lio ? change.last_odom_time : (is_start ? m_state.last_seen_time.load() : 0.0));
     m_state.phase.store(MappingStatus::MAPPING);
     transition.commit();
   }
 
   // ---- Phase 4: resume (the transition releases m_transitioning). ----
   publishStatus();
-  return true;
+  change.ok = true;
+  return change;
 }
 
 // IDLE -> MAPPING; see StartMapping.srv for the contract.
@@ -1036,17 +934,11 @@ void PGONode::startMappingCB(
   const std::shared_ptr<syncai_common::srv::StartMapping::Request> request,
   std::shared_ptr<syncai_common::srv::StartMapping::Response> response)
 {
-  std::string message;
-  double last_odom_time = 0.0;
-  uint32_t dropped = 0;
-  uint32_t unloaded = 0;
-  const bool ok = beginRun(
-    request->reset_lio, syncai_common::msg::MappingStatus::IDLE, message, last_odom_time, dropped,
-    unloaded);
-  response->success = ok;
-  response->lio_last_odom_time = last_odom_time;
-  if (!ok) {
-    response->message = message;
+  const RunChange change = beginRun(request->reset_lio, syncai_common::msg::MappingStatus::IDLE);
+  response->success = change.ok;
+  response->lio_last_odom_time = change.last_odom_time;
+  if (!change.ok) {
+    response->message = change.message;
     return;
   }
   // UI copy, rendered verbatim by the console, and the last chance for the stillness warning:
@@ -1065,18 +957,12 @@ void PGONode::resetMappingCB(
   const std::shared_ptr<syncai_common::srv::ResetMapping::Request> request,
   std::shared_ptr<syncai_common::srv::ResetMapping::Response> response)
 {
-  std::string message;
-  double last_odom_time = 0.0;
-  uint32_t dropped = 0;
-  uint32_t unloaded = 0;
-  const bool ok = beginRun(
-    request->reset_lio, syncai_common::msg::MappingStatus::MAPPING, message, last_odom_time,
-    dropped, unloaded);
-  response->success = ok;
-  response->lio_last_odom_time = last_odom_time;
-  response->dropped_key_poses = dropped;
-  if (!ok) {
-    response->message = message;
+  const RunChange change = beginRun(request->reset_lio, syncai_common::msg::MappingStatus::MAPPING);
+  response->success = change.ok;
+  response->lio_last_odom_time = change.last_odom_time;
+  response->dropped_key_poses = change.dropped;
+  if (!change.ok) {
+    response->message = change.message;
     return;
   }
   // UI copy, as in startMappingCB.
@@ -1086,14 +972,14 @@ void PGONode::resetMappingCB(
                         : "Pose graph reset. The LIO front end was left running.";
   // A reset is always a new, empty map: it does not go back to the start of a resume. Said,
   // because the operator's map view has just lost the saved map as well.
-  if (unloaded > 0)
+  if (change.unloaded > 0)
     response->message +=
       " The saved map this run had resumed is no longer loaded (it is unchanged on disk): this "
       "is a new, empty map.";
   RCLCPP_WARN(
     this->get_logger(),
     "[PGONode][resetMappingCB] %s (dropped %u key poses, unloaded %u of a resumed map)",
-    response->message.c_str(), dropped, unloaded);
+    response->message.c_str(), change.dropped, change.unloaded);
 }
 
 bool PGONode::collectAlignmentPairs(double boundary, std::vector<PendingPair> & pairs)
@@ -1122,6 +1008,41 @@ bool PGONode::collectAlignmentPairs(double boundary, std::vector<PendingPair> & 
   return pairs.size() >= wanted;
 }
 
+bool PGONode::hintFromLastPose(
+  const char * tag, const std::string & map_name, SessionAlignRequest & align)
+{
+  const std::string & file = m_node_config.resume_last_pose_file;
+  if (!m_node_config.resume_use_last_pose || file.empty()) return false;
+  std::string why;
+  const auto last = readLastPoseFile(file, why);
+  if (!last) {
+    RCLCPP_INFO(
+      this->get_logger(), "[PGONode][%s] no last pose to start from (%s: %s)", tag, file.c_str(),
+      why.c_str());
+    return false;
+  }
+  if (last->map != map_name) {
+    RCLCPP_INFO(
+      this->get_logger(),
+      "[PGONode][%s] the localizer's last pose is on map '%s', not '%s': not used", tag,
+      last->map.c_str(), map_name.c_str());
+    return false;
+  }
+  align.use_hint = true;
+  // The body above the ground the file gives; z only picks the storey.
+  align.hint_position =
+    V3D(last->x, last->y, last->ground_z + m_node_config.map_clean.lidar_height);
+  align.hint_yaw = last->yaw;
+  align.hint_radius = m_node_config.resume_last_pose_radius_m;
+  align.hint_yaw_deg = m_node_config.resume_last_pose_yaw_deg;
+  RCLCPP_INFO(
+    this->get_logger(),
+    "[PGONode][%s] trying the localizer's last pose first: (%.2f, %.2f) yaw %.1f deg, saved %s",
+    tag, last->x, last->y, last->yaw * 180.0 / M_PI,
+    last->saved_at.empty() ? "at an unknown time" : last->saved_at.c_str());
+  return true;
+}
+
 // IDLE -> MAPPING with a saved map loaded. The order is beginRun's idea taken further: whatever
 // can fail without having touched anything runs first (the load, while still IDLE), and nothing
 // is built until the alignment has an answer.
@@ -1143,7 +1064,7 @@ void PGONode::resumeMappingCB(
   // a collection in flight and releases the claim.
   RunTransition transition(*this);
   if (!transition.claimed()) {
-    response->message = "A start, resume or reset is already running";
+    response->message = kTransitionRunning;
     return;
   }
 
@@ -1231,39 +1152,8 @@ void PGONode::resumeMappingCB(
   align.hint_yaw = request->yaw;
   // No hint from the caller: where the nav session's localizer last had the robot, if that was
   // on this map. The file names a map by its directory's name, as [map] name does.
-  bool from_last_pose = false;
-  if (
-    !request->use_hint && m_node_config.resume_use_last_pose &&
-    !m_node_config.resume_last_pose_file.empty()) {
-    std::string why;
-    const std::string map_name = prior_dir.filename().string();
-    const auto last = readLastPoseFile(m_node_config.resume_last_pose_file, why);
-    if (!last) {
-      RCLCPP_INFO(
-        this->get_logger(), "[PGONode][%s] no last pose to start from (%s: %s)", tag,
-        m_node_config.resume_last_pose_file.c_str(), why.c_str());
-    } else if (last->map != map_name) {
-      RCLCPP_INFO(
-        this->get_logger(),
-        "[PGONode][%s] the localizer's last pose is on map '%s', not '%s': not used", tag,
-        last->map.c_str(), map_name.c_str());
-    } else {
-      from_last_pose = true;
-      align.use_hint = true;
-      // The body above the ground the file gives; z only picks the storey.
-      align.hint_position =
-        V3D(last->x, last->y, last->ground_z + m_node_config.map_clean.lidar_height);
-      align.hint_yaw = last->yaw;
-      align.hint_radius = m_node_config.resume_last_pose_radius_m;
-      align.hint_yaw_deg = m_node_config.resume_last_pose_yaw_deg;
-      RCLCPP_INFO(
-        this->get_logger(),
-        "[PGONode][%s] trying the localizer's last pose first: (%.2f, %.2f) yaw %.1f deg, saved "
-        "%s",
-        tag, last->x, last->y, last->yaw * 180.0 / M_PI,
-        last->saved_at.empty() ? "at an unknown time" : last->saved_at.c_str());
-    }
-  }
+  bool from_last_pose =
+    !request->use_hint && hintFromLastPose(tag, prior_dir.filename().string(), align);
   // Not a refusal: the accumulation goes through the odometry, so a robot that moved is still
   // aligned correctly. But it was told to stand, and the IMU initialisation before these scans
   // could not see it move either.
@@ -1380,38 +1270,33 @@ void PGONode::saveMapsCB(
   // IDLE and is refused).
   std::lock_guard<std::mutex> pgo_lock(m_pgo_mutex);
 
+  auto refuse = [&response](const std::string & message) {
+    response->success = false;
+    response->message = message;
+  };
+
   // RESETTING is observable here: beginRun's phase 2 runs without the mutex.
   const uint8_t phase = m_state.phase.load();
   if (phase != MappingStatus::MAPPING) {
-    response->success = false;
-    response->message =
+    return refuse(
       phase == MappingStatus::IDLE
         ? "Not mapping (idle): nothing to save. Call start_mapping to begin a run."
-        : "A start, resume or reset is in progress; try again in a moment.";
-    return;
+        : "A start, resume or reset is in progress; try again in a moment.");
   }
 
   // Refused before anything is written, so a caller built against a newer interface cannot end
   // the run on a value this node does not know.
   using syncai_common::srv::SaveMaps;
   if (request->octomap > SaveMaps::Request::OCTOMAP_OFF) {
-    response->success = false;
-    response->message =
-      "Unknown 3D map choice " + std::to_string(request->octomap) + "; nothing was saved.";
-    return;
+    return refuse(
+      "Unknown 3D map choice " + std::to_string(request->octomap) + "; nothing was saved.");
   }
 
   if (!std::filesystem::exists(request->file_path)) {
-    response->success = false;
-    response->message = request->file_path + " IS NOT EXISTS!";
-    return;
+    return refuse(request->file_path + " IS NOT EXISTS!");
   }
 
-  if (m_pgo->keyPoses().size() == 0) {
-    response->success = false;
-    response->message = "NO POSES!";
-    return;
-  }
+  if (m_pgo->keyPoses().empty()) return refuse("NO POSES!");
 
   // A resumed run is saved as another map. Into the directory it was read from, the save below
   // would empty patches/ first, the only copy of the saved map, and a write that then failed
@@ -1420,11 +1305,9 @@ void PGONode::saveMapsCB(
   if (!m_prior_dir.empty()) {
     std::error_code ec;
     if (std::filesystem::equivalent(request->file_path, m_prior_dir, ec) && !ec) {
-      response->success = false;
-      response->message =
+      return refuse(
         "This run was resumed from that map: save it under a new map name. Nothing was saved, "
-        "the run is kept.";
-      return;
+        "the run is kept.");
     }
   }
 
@@ -1441,15 +1324,9 @@ void PGONode::saveMapsCB(
   // Caught, reported, and the run kept.
   try {
     if (request->save_patches) {
-      if (std::filesystem::exists(patches_dir)) {
-        std::filesystem::remove_all(patches_dir);
-      }
-
-      std::filesystem::create_directories(patches_dir);
-
-      if (std::filesystem::exists(poses_txt_path)) {
-        std::filesystem::remove(poses_txt_path);
-      }
+      // writeKeyframes makes them anew; neither removal minds an absent path.
+      std::filesystem::remove_all(patches_dir);
+      std::filesystem::remove(poses_txt_path);
       // A clean of the previous save here may still be running; its input is being replaced.
       stopMapCleanFor(p_dir);
       MapCleanLauncher::removeOutputs(p_dir);
@@ -1464,8 +1341,7 @@ void PGONode::saveMapsCB(
     // previous map.pcd whole rather than truncated.
     writeMergedMapPcd(map_path, m_pgo->keyPoses());
   } catch (const std::exception & e) {
-    response->success = false;
-    response->message = std::string("Save failed: ") + e.what() + "; the run is kept.";
+    refuse(std::string("Save failed: ") + e.what() + "; the run is kept.");
     RCLCPP_ERROR(this->get_logger(), "[PGONode][saveMapsCB] %s", response->message.c_str());
     return;
   }

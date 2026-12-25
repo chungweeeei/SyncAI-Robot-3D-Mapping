@@ -275,7 +275,7 @@ struct Counts
 using CountMap = std::unordered_map<octomap::OcTreeKey, Counts, octomap::OcTreeKey::KeyHash>;
 
 // A resumed map's hits and misses per mapping run (sessions.json), beside the
-// totals in Counts: voxel `slot`, run `r` at slot * runs + r. The totals alone
+// totals in Counts, indexed by at(). The totals alone
 // cannot tell a person from a shelf that arrived between two runs: both are
 // hit by a few scans and seen through by many, and only the order differs --
 // the shelf's misses all come from before its first hit. Nothing is allocated
@@ -287,6 +287,7 @@ struct RunCounts
   uint32_t slots = 0;
 
   bool split() const { return runs > 1; }
+  size_t at(uint32_t slot, size_t run) const { return size_t(slot) * runs + run; }
   uint32_t addSlot()
   {
     hits.resize((size_t(slots) + 1) * runs, 0);
@@ -478,15 +479,12 @@ size_t fillFloor(
 constexpr double kStoreyTol = 1.0;   // m; well under any storey height
 constexpr double kLevelReach = 3.0;  // m
 
-// The robot's own path (Clean::sweptByTrack): the voxels its body swept
-// (Params::track_clear_radius). Per pair of consecutive keyframes of one run,
-// the columns within the radius of the segment between them, from the
-// interpolated floor + floor_band up to floor + track_clear_height. A segment
-// longer than kTrackMaxSegment is a jump (a relocalised or resumed start), not
-// a walk; one on a stretch whose height varies by more than kTrackLevelTol
-// within kTrackLevelWindow keyframes either side is on stairs or a landing,
-// where the keyframe's floor (z - lidar_height) is not the tread under the
-// body, and a tread would fall inside the band.
+// The robot's own path (Clean::sweptByTrack, Params::track_clear_radius): per
+// pair of consecutive keyframes of one run, the columns within the radius of the
+// segment between them, from the interpolated floor + floor_band up to floor +
+// track_clear_height. A segment longer than kTrackMaxSegment is a jump (a
+// relocalised or resumed start), not a walk; one whose height varies by more
+// than kTrackLevelTol within kTrackLevelWindow keyframes is on stairs.
 constexpr double kTrackMaxSegment = 1.0;  // m; keyframes are ~0.5 m apart
 constexpr double kTrackLevelTol = 0.1;    // m
 constexpr size_t kTrackLevelWindow = 8;   // keyframes either side
@@ -608,7 +606,7 @@ struct Clean
       for (const auto & k : hit_keys) {
         Counts & c = countsOf(k);
         ++c.hits;
-        if (runs.split()) ++runs.hits[size_t(c.slot) * runs.runs + run];
+        if (runs.split()) ++runs.hits[runs.at(c.slot, run)];
       }
       for (const auto & k : clipped_keys) ++countsOf(k).clipped;
       out.clipped_rays += scan.clipped_ends.size();
@@ -652,7 +650,7 @@ struct Clean
           auto it = counts.find(k);
           if (it == counts.end()) continue;
           ++it->second.misses;
-          if (runs.split()) ++runs.misses[size_t(it->second.slot) * runs.runs + run];
+          if (runs.split()) ++runs.misses[runs.at(it->second.slot, run)];
         }
         if (building) {
           try {
@@ -775,23 +773,15 @@ struct Clean
              misses >= (uint32_t)params.dynamic_min_miss &&
              misses >= params.dynamic_miss_ratio * hits;
     };
-    // A resumed map: whether the voxel, seen through over all its runs, stands
-    // from some later run on -- hit there by enough scans not to be a one-off
-    // (the sparse rule's count) and not seen through by that run or any after
-    // it. Something that arrived between two runs does; a person does not, in
-    // whichever run they walked; something that left has no hit in a later run
-    // to stand on. Counting back from the last run, each step adds one more
-    // run's scans to both sides.
-    //
-    // What it cannot tell apart, like the rule within one run: a person who
-    // stood still for every scan a later run took of that place is a thing
-    // that arrived.
+    // A resumed map: whether the voxel stands from some later run on (see
+    // Params::dynamic_miss_ratio). Counting back from the last run, each step
+    // adds one more run's scans to both sides.
     auto standsSinceALaterRun = [&](const Counts & c) {
       const uint32_t enough = static_cast<uint32_t>(std::max(1, params.sparse_min_hits));
       uint32_t hits = 0, misses = 0;
       for (size_t r = runs.runs; r-- > 1;) {
-        hits += runs.hits[size_t(c.slot) * runs.runs + r];
-        misses += runs.misses[size_t(c.slot) * runs.runs + r];
+        hits += runs.hits[runs.at(c.slot, r)];
+        misses += runs.misses[runs.at(c.slot, r)];
         if (hits >= enough && !seenThrough(hits, misses)) return true;
       }
       return false;
@@ -846,8 +836,8 @@ struct Clean
   // Freed before pass 3 so the tree and the map cloud never coexist.
   bool finishTree()
   {
-    if (building && progress && !progress("tree", 0, 0)) return false;
     if (building) {
+      if (progress && !progress("tree", 0, 0)) return false;
       try {
         const float free_log = tree.getClampingThresMinLog();
         const float occupied_log = tree.getClampingThresMaxLog();
@@ -968,12 +958,6 @@ struct Clean
   }
 };
 
-bool cleanImpl(
-  const fs::path & dir, const Params & params, Measurements & out, const Progress & progress)
-{
-  return Clean(dir, params, out, progress).run();
-}
-
 }  // namespace
 
 bool clean(
@@ -994,7 +978,7 @@ bool clean(
     }
   };
   try {
-    const bool done = cleanImpl(dir, params, out, progress);
+    const bool done = Clean(dir, params, out, progress).run();
     if (!done) removeTmp();
     return done;
   } catch (...) {

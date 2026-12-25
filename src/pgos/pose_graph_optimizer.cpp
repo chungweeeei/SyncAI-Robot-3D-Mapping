@@ -1,11 +1,11 @@
 #include "syncai_mapping/pgos/pose_graph_optimizer.h"
 
+#include <pcl/common/transforms.h>
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
-
-#include "syncai_mapping/pgos/registration.h"
 
 namespace syncai_mapping
 {
@@ -32,8 +32,6 @@ PoseGraphOptimizer::PoseGraphOptimizer(const PoseGraphOptimizerConfig & config) 
   isam2_params.relinearizeThreshold = 0.01;
   isam2_params.relinearizeSkip = 1;
   m_isam2 = std::make_shared<gtsam::ISAM2>(isam2_params);
-  m_initial_values.clear();
-  m_graph.resize(0);
   m_r_offset.setIdentity();
   m_t_offset.setZero();
 
@@ -72,6 +70,12 @@ double PoseGraphOptimizer::pathSince(const KeyPoseWithCloud & cur, size_t target
   return isPrior(target) ? cur.travelled : cur.travelled - m_key_poses[target].travelled;
 }
 
+double PoseGraphOptimizer::allowedCorrection(const KeyPoseWithCloud & cur, size_t target) const
+{
+  return std::max(
+    m_config.loop_search_radius, m_config.loop_max_drift_ratio * pathSince(cur, target));
+}
+
 bool PoseGraphOptimizer::pastTimeGate(const KeyPoseWithCloud & cur, size_t target) const
 {
   return isPrior(target) ||
@@ -105,7 +109,7 @@ void PoseGraphOptimizer::makeScanContext(KeyPoseWithCloud & item, const M3D & r)
   item.sc_ring_key = ScanContext::ringKey(item.sc_desc);
 }
 
-bool PoseGraphOptimizer::isKeyPose(const PoseWithTime & pose)
+bool PoseGraphOptimizer::isKeyPose(const PoseWithTime & pose) const
 {
   // The run's first pair is a keyframe. Also what keeps the test below off a loaded keyframe,
   // which has no LIO pose to compare with.
@@ -117,17 +121,12 @@ bool PoseGraphOptimizer::isKeyPose(const PoseWithTime & pose)
   double delta_deg =
     Eigen::Quaterniond(pose.r).angularDistance(Eigen::Quaterniond(last_item.r_local)) * 180.0 /
     M_PI;
-
-  if (delta_trans > m_config.keyframe_delta_m || delta_deg > m_config.keyframe_delta_deg)
-    return true;
-
-  return false;
+  return delta_trans > m_config.keyframe_delta_m || delta_deg > m_config.keyframe_delta_deg;
 }
 
 bool PoseGraphOptimizer::addKeyPose(const CloudWithPose & cloud_with_pose)
 {
-  bool is_key_pose = isKeyPose(cloud_with_pose.pose);
-  if (!is_key_pose) return false;
+  if (!isKeyPose(cloud_with_pose.pose)) return false;
 
   size_t idx = m_key_poses.size();  // Index of the new node
 
@@ -209,7 +208,7 @@ bool PoseGraphOptimizer::addKeyPose(const CloudWithPose & cloud_with_pose)
   return true;
 }
 
-CloudType::Ptr PoseGraphOptimizer::getSubMap(int idx, int half_range, double resolution)
+CloudType::Ptr PoseGraphOptimizer::getSubMap(int idx, int half_range, double resolution) const
 {
   assert(idx >= 0 && idx < static_cast<int>(m_key_poses.size()));
   // Index neighbours are neighbours on the ground only within one run: the keyframe after a saved
@@ -219,33 +218,22 @@ CloudType::Ptr PoseGraphOptimizer::getSubMap(int idx, int half_range, double res
   int max_idx = std::min(end - 1, idx + half_range);
 
   CloudType::Ptr ret(new CloudType);
+  CloudType world;
   for (int i = min_idx; i <= max_idx; i++) {
-    CloudType::Ptr body_cloud = m_key_poses[i].body_cloud;
-    CloudType::Ptr global_cloud(new CloudType);
-    pcl::transformPointCloud(
-      *body_cloud, *global_cloud, m_key_poses[i].t_global,
-      Eigen::Quaterniond(m_key_poses[i].r_global));
-    *ret += *global_cloud;
+    const KeyPoseWithCloud & kp = m_key_poses[i];
+    pcl::transformPointCloud(*kp.body_cloud, world, kp.t_global, Eigen::Quaterniond(kp.r_global));
+    *ret += world;
   }
-  if (resolution > 0) {
-    pcl::VoxelGrid<PointType> voxel_grid;
-    voxel_grid.setLeafSize(resolution, resolution, resolution);
-    voxel_grid.setInputCloud(ret);
-    voxel_grid.filter(*ret);
-  }
-  return ret;
+  return resolution > 0 ? voxelized(ret, resolution) : ret;
 }
 
 std::vector<PoseGraphOptimizer::LoopCandidate> PoseGraphOptimizer::radiusCandidates(size_t cur_idx)
 {
   const KeyPoseWithCloud & cur = m_key_poses[cur_idx];
 
-  // How far (xy) a past keyframe may lie from the current estimate. A fixed loop_search_radius
-  // never sees a revisit whose drift exceeds it, although the drift gate would accept a
-  // correction of up to loop_max_drift_ratio of the path: with the defaults, 1 m against 5 m
-  // after 100 m. With loop_radius_drift_scaled the search uses the gate's own bound, per
-  // candidate, capped at what the coarse GICP stage can still pull in from the current estimate
-  // (the guess); beyond that it cannot converge and the candidate only costs a registration.
+  // How far (xy) a past keyframe may lie from the current estimate. With loop_radius_drift_scaled
+  // that is what the drift gate would accept, per candidate, capped at what the coarse GICP stage
+  // can still pull in from the current estimate (the guess).
   // z stays at loop_search_radius: loops do not correct z (planar), so a revisit is on the same
   // level, and a floor above is not one.
   const bool scaled = m_config.loop_radius_drift_scaled && m_config.loop_max_drift_ratio > 0.0;
@@ -258,9 +246,8 @@ std::vector<PoseGraphOptimizer::LoopCandidate> PoseGraphOptimizer::radiusCandida
     const KeyPoseWithCloud & kp = m_key_poses[i];
     if (!pastTimeGate(cur, i)) continue;
     if (std::abs(kp.t_global.z() - cur.t_global.z()) > m_config.loop_search_radius) continue;
-    double allowed = m_config.loop_search_radius;
-    if (scaled)
-      allowed = std::min(cap, std::max(allowed, m_config.loop_max_drift_ratio * pathSince(cur, i)));
+    const double allowed =
+      scaled ? std::min(cap, allowedCorrection(cur, i)) : m_config.loop_search_radius;
     const double d = (kp.t_global - cur.t_global).head<2>().norm();
     if (d <= allowed) near.emplace_back(d, i);
   }
@@ -297,12 +284,11 @@ bool PoseGraphOptimizer::scanContextCandidate(size_t cur_idx, LoopCandidate & ca
   std::vector<std::pair<float, size_t>> by_key;
   for (size_t i = 0; i < cur_idx; i++) {
     const KeyPoseWithCloud & kp = m_key_poses[i];
-    if (!isPrior(i) && cur.time - kp.time <= m_config.loop_time_tresh) continue;
-    if (m_config.loop_max_drift_ratio > 0.0) {
-      const double allowed =
-        std::max(m_config.loop_search_radius, m_config.loop_max_drift_ratio * pathSince(cur, i));
-      if ((kp.t_global - cur.t_global).head<2>().norm() > allowed + reach) continue;
-    }
+    if (!pastTimeGate(cur, i)) continue;
+    if (
+      m_config.loop_max_drift_ratio > 0.0 &&
+      (kp.t_global - cur.t_global).head<2>().norm() > allowedCorrection(cur, i) + reach)
+      continue;
     by_key.emplace_back((kp.sc_ring_key - cur.sc_ring_key).squaredNorm(), i);
   }
   if (by_key.empty()) return false;
@@ -359,27 +345,18 @@ bool PoseGraphOptimizer::verifyCandidate(
     source = voxelized(source, m_config.loop_submap_resolution);
 
   // GICP and the overlap / inlier / fitness / degeneracy gates (registration.h).
-  const RegistrationGates gates = m_config.loopGates();
-  RegistrationReport reg;
   M4D transform = M4D::Identity();
-  const bool registered = registerAndScore(
-    m_gicp, m_gicp_coarse, source, target, candidate.coarse, gates, reg, transform);
-  report.converged = reg.converged;
-  report.fitness = reg.fitness;
-  report.overlap_ratio = reg.overlap_ratio;
-  report.inlier_ratio = reg.inlier_ratio;
-  report.xy_info_ratio = reg.xy_info_ratio;
-  if (!registered) {
-    report.reject_reason = reg.reject_reason;
+  if (!registerAndScore(
+        m_gicp, m_gicp_coarse, source, target, candidate.coarse, m_config.loopGates(),
+        report.registration, transform)) {
+    report.reject_reason = report.registration.reject_reason;
     return false;
   }
 
   // Registered pose = transform * initial pose; the correction maps the graph pose onto it.
   const M4D refined = transform * toMatrix(candidate.r_init, candidate.t_init);
   report.correction_m = (refined.block<2, 1>(0, 3) - cur.t_global.head<2>()).norm();
-  report.allowed_m = std::max(
-    m_config.loop_search_radius,
-    m_config.loop_max_drift_ratio * pathSince(cur, candidate.target_id));
+  report.allowed_m = allowedCorrection(cur, candidate.target_id);
   if (m_config.loop_max_drift_ratio > 0.0 && report.correction_m > report.allowed_m) {
     report.reject_reason = "drift (correction too large for the path travelled)";
     return false;
@@ -416,11 +393,11 @@ void PoseGraphOptimizer::searchForLoopPairs()
     M4D correction;
     if (
       verifyCandidate(cur_idx, candidate, report, correction) &&
-      report.inlier_ratio > best_inlier) {
+      report.registration.inlier_ratio > best_inlier) {
       found = true;
       best_target = candidate.target_id;
-      best_inlier = report.inlier_ratio;
-      best_fitness = report.fitness;
+      best_inlier = report.registration.inlier_ratio;
+      best_fitness = report.registration.fitness;
       best_correction = correction;
     }
     m_last_candidates.push_back(report);
@@ -440,16 +417,13 @@ void PoseGraphOptimizer::searchForLoopPairs()
 }
 
 LoopPair PoseGraphOptimizer::makeLoopPair(
-  size_t cur_idx, size_t loop_idx, const M4D & correction, double score)
+  size_t cur_idx, size_t loop_idx, const M4D & correction, double score) const
 {
   // `correction`: the world-frame transform mapping the source keyframe's world cloud onto the
-  // submap. What it asked of the source's height, before the projection below drops it:
+  // submap. Keep only x / y / yaw; world z, roll and pitch stay as the graph has them. The source
+  // POSE is displaced by the registration's xy displacement (the raw translation column is
+  // meaningless far from the origin when the transform rotates) and yawed about world z.
   const V3D src_before = m_key_poses[cur_idx].t_global;
-  const double registered_dz =
-    (correction.block<3, 3>(0, 0) * src_before + correction.block<3, 1>(0, 3)).z() - src_before.z();
-  // Keep only x / y / yaw; world z, roll and pitch stay as the graph has them. The source POSE is
-  // displaced by the registration's xy displacement (the raw translation column is meaningless
-  // far from the origin when the transform rotates) and yawed about world z.
   const M3D r_full = correction.block<3, 3>(0, 0);
   const V3D t_full = correction.block<3, 1>(0, 3);
   const V3D displaced = r_full * src_before + t_full;
@@ -461,14 +435,15 @@ LoopPair PoseGraphOptimizer::makeLoopPair(
   one_pair.source_id = cur_idx;
   one_pair.target_id = loop_idx;
   one_pair.score = score;
-  one_pair.registered_dz = registered_dz;
+  // What the registration asked of the source's height, which the projection drops.
+  one_pair.registered_dz = displaced.z() - src_before.z();
   one_pair.gicp_r = loop_transform.block<3, 3>(0, 0);
   one_pair.gicp_t = loop_transform.block<3, 1>(0, 3);
 
   // The corrected source pose, then its world-frame (dx, dy, dyaw) from the target, for
   // PlanarLoopFactor.
-  M3D r_refined = one_pair.gicp_r * m_key_poses[cur_idx].r_global;
-  V3D t_refined = one_pair.gicp_r * m_key_poses[cur_idx].t_global + one_pair.gicp_t;
+  const M3D r_refined = one_pair.gicp_r * m_key_poses[cur_idx].r_global;
+  const V3D t_refined = one_pair.gicp_r * src_before + one_pair.gicp_t;
   const V3D d = t_refined - m_key_poses[loop_idx].t_global;
   const double dyaw = yawOf(r_refined) - yawOf(m_key_poses[loop_idx].r_global);
   one_pair.planar_meas = V3D(d.x(), d.y(), wrapAngle(dyaw));

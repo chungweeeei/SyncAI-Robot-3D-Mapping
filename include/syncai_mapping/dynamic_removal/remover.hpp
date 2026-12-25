@@ -102,36 +102,24 @@ struct Params
   // has the same signature; measure dynamic_voxels before tightening this.
   // dynamic_min_miss <= 0 turns this off.
   //
-  // Across the runs of a resumed map that count alone is wrong one way round:
-  // a shelf put there between two runs is hit by the new run's few keyframes
-  // and "seen through" by every old one that looked at the empty spot, and
-  // went from map.pcd and, free, from the tree the planner walks on. So a
+  // Across the runs of a resumed map that count alone takes what arrived between
+  // two runs (a new shelf: few hits, "seen through" by every old scan). So a
   // dynamic voxel is kept when it STANDS FROM SOME LATER RUN ON: counting only
   // that run and the ones after it, at least sparse_min_hits hits and not
-  // dynamic by the rule above. What left between two runs is still removed
-  // (no later hit to stand on), and so is a person, in whichever run. One run
-  // (no sessions.json) is judged exactly as before.
+  // dynamic by the rule above.
   double dynamic_miss_ratio = 2.0;
   int dynamic_min_miss = 3;
-  // The mapping robot's own path. Where the robot walked, its body was: within
-  // track_clear_radius (m) of the track, between floor + floor_band and floor
-  // + track_clear_height (m), nothing stood for good. A voxel hit there that
-  // at least dynamic_min_miss scans (and at least one) also saw through is
-  // removed however often it was hit: someone who stood on the path after the
-  // robot had passed, a door shut on another pass. The dynamic rule cannot
-  // take those: they were seen standing about as often as seen through
-  // (README, "Cleaning map.pcd", has the case this was written for).
+  // The mapping robot's own path: within track_clear_radius (m) of the track,
+  // between floor + floor_band and floor + track_clear_height (m), a voxel at
+  // least dynamic_min_miss scans saw through is removed however often it was
+  // hit (README, "Cleaning map.pcd").
   //
-  // The radius is under the body's half-width, so a wall beside the track
-  // stays with the passes some 0.1 m apart; the band starts above the floor
-  // band, so a kerb or a tread the track's height wobbles over stays; and
-  // only level stretches of track count (within 0.1 m over 8 keyframes either
-  // side), so stairs and their landings, where a keyframe's floor is not the
-  // floor under it, are left to the other rules. track_clear_height is the
-  // planner's body_clearance: what the robot passed under is cleared up to
-  // there, since the robot did pass. A resumed map's voxel that stands from a
-  // later run on (see above) is not cleared: a run's path says nothing about
-  // what arrived after it. track_clear_radius <= 0 turns this off.
+  // The radius is under the body's half-width, so a wall beside the track stays
+  // with the passes some 0.1 m apart. Only level stretches count (within 0.1 m
+  // over 8 keyframes either side): on stairs a keyframe's floor is not the floor
+  // under it. track_clear_height is the planner's body_clearance, since the
+  // robot did pass there. A voxel that stands from a later run on (see above)
+  // is not cleared. track_clear_radius <= 0 turns this off.
   double track_clear_radius = 0.2;
   // The robot's body: no default.
   double track_clear_height = std::numeric_limits<double>::quiet_NaN();
@@ -273,7 +261,7 @@ inline const std::array<MeasurementField, 21> kMeasurementFields = {{
 // here is added there.
 using Progress = std::function<bool(const char *, size_t, size_t)>;
 
-// No poses.txt or no readable patch; its own type so the CLI exits 2, not 3.
+// No poses.txt or no readable patch; its own type so the CLIs exit 2, not 3.
 class InputError : public std::runtime_error
 {
 public:

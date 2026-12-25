@@ -1,11 +1,11 @@
 #include "syncai_mapping/pgos/sessions.h"
 
 #include <fstream>
-#include <stdexcept>
 #include <system_error>
 #include <utility>
 
 #include "nlohmann/json.hpp"
+#include "syncai_mapping/atomic_text_file.hpp"
 
 namespace syncai_mapping
 {
@@ -25,31 +25,15 @@ void writeSessions(
   }
 
   const std::filesystem::path path = dir / kSessionsFile;
-  std::error_code ec;
   if (sessions.size() <= 1) {
+    std::error_code ec;
     std::filesystem::remove(path, ec);
     return;
   }
   nlohmann::ordered_json doc;
   doc["version"] = 1;
   doc["sessions"] = sessions;
-
-  const std::filesystem::path tmp = path.string() + ".tmp";
-  {
-    std::ofstream out(tmp, std::ios::trunc);
-    out << doc.dump(2) << "\n";
-    out.close();
-    if (!out) {
-      std::filesystem::remove(tmp, ec);
-      throw std::runtime_error("write failed: " + tmp.string());
-    }
-  }
-  std::filesystem::rename(tmp, path, ec);
-  if (ec) {
-    const std::string why = ec.message();
-    std::filesystem::remove(tmp, ec);
-    throw std::runtime_error("cannot rename " + tmp.string() + ": " + why);
-  }
+  writeTextAtomic(path, path.string() + ".tmp", doc.dump(2) + "\n");
 }
 
 bool readSessions(

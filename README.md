@@ -3,16 +3,18 @@
 The ROS 2 package **`syncai_mapping`** (C++17, `rclcpp`): SyncAI's mapping back end. The repo root
 is the package itself, pulled into SyncAI-Robot-Workspace with vcstool as `src/syncai_mapping`.
 
-It has two executables:
+It has three executables:
 
 - **`pgo_node`**: a pose graph over `syncai_pointlio`'s odometry and dense body clouds. It picks
   keyframes, closes loops (small_gicp GICP + GTSAM iSAM2), broadcasts the
   `map → <robot_id>/pointlio_odom` correction, streams the "map so far" to the operator console,
   and serves `start_mapping`, `resume_mapping`, `save_maps` and `reset_mapping`. It runs only in
   the mapping session; in navigation `syncai_localizer` owns the same TF.
-- **`clean_map`**: a detached job `pgo_node` starts after each save. It rewrites the saved
-  `map.pcd` without people and one-off returns, and, when the save asks for it (`octomap`, else
-  `map_clean_octomap`, off by default), writes `octomap.bt`, the occupancy tree `syncai_global_planner`'s `Octo3D` plans 3D global paths on.
+- **`clean_map`**: the detached job `pgo_node` starts after a save. It rewrites `map.pcd` without
+  people and one-off returns and, when the save asks for it, writes `octomap.bt`, the tree
+  `syncai_global_planner`'s `Octo3D` plans on.
+- **`apply_octomap_edits`**: run by hand, puts the ground an operator painted in the console into
+  `octomap.bt`.
 
 ```
    syncai_pointlio            /<id>/pointlio/{body_cloud_dense, lio_odom}
@@ -32,9 +34,13 @@ It has two executables:
         │                                       clean_map ──► map.pcd (cleaned), [octomap.bt]
 ```
 
-Source layout: `src/pgos/` is the pose graph (upstream-derived, MIT), `src/pgo_node_impl.cpp` is
-the ROS node, `src/dynamic_removal/` is the map cleaning and the ground patches, and `src/apps/`
-holds one entry point per executable, named after it.
+| Source | What |
+|---|---|
+| `src/apps/` | one entry point per executable, named after it |
+| `src/pgo_node_impl.cpp` | the ROS node: parameters, intake, the run's state machine, the services |
+| `src/pgos/` | the pose graph, map reading / writing and the resume's alignment (upstream-derived, no ROS) |
+| `src/map_cloud_handoff.cpp`, `src/map_clean_launcher.cpp` | the node's live-map files and its `clean_map` processes (no ROS) |
+| `src/dynamic_removal/` | the map cleaning, its status file and the ground patches |
 
 Paths below such as `~/robot_ws`, `config/system.ini` and `map/<name>` refer to the robot's
 SyncAI-Robot-Workspace deployment.
@@ -74,8 +80,8 @@ All under `/<robot_id>/pgo/` except the TF.
 Both map outputs are published only when someone subscribes, after a new keyframe, and at most
 every `map_cloud_pub_period` (3 s). They are a preview: each keyframe is voxelised to
 `map_cloud_resolution` once, at insertion (a resumed map's when it is loaded), and the merge
-stacks those copies, re-voxelising every 2 M points, so it never holds a second dense copy of the
-run. A resumed map appears with the run's first keyframe, a scan after `resume_mapping` returns.
+stacks those copies, so it never holds a second dense copy of the run. A resumed map appears with
+the run's first keyframe, a scan after `resume_mapping` returns.
 
 ### Map-cloud file hand-off
 
@@ -102,28 +108,26 @@ notice:
 
 ### `save_maps`
 
-`file_path` must be an existing directory. `octomap` decides whether this save's clean also
-builds `octomap.bt`: `OCTOMAP_ON` / `OCTOMAP_OFF`, or `OCTOMAP_DEFAULT` (0, what a caller that
-sets nothing sends) for `map_clean_octomap`. Any other value is refused before anything is
-written. The choice is recorded as the sidecar's `params.octomap`. The node writes:
+`file_path` must be an existing directory. `octomap` says whether this save's clean also builds
+`octomap.bt`: `OCTOMAP_ON`, `OCTOMAP_OFF`, or `OCTOMAP_DEFAULT` (0) for `map_clean_octomap`. The
+node writes:
 
 | File | Content |
 |---|---|
-| `map.pcd` | all keyframes in their corrected global poses, binary, not voxel-filtered; later replaced by `clean_map`'s output. Streamed one keyframe at a time through `map.pcd.save.tmp` and renamed: the merge is never held in memory, and a failed save leaves the previous file whole |
+| `map.pcd` | all keyframes in their corrected global poses, binary, not voxel-filtered; later replaced by `clean_map`'s output. Written through `map.pcd.save.tmp`, so a failed save leaves the previous file whole |
 | `patches/<i>.pcd` | (with `save_patches`) one body-frame cloud per keyframe |
 | `poses.txt` | (with `save_patches`) `<i>.pcd tx ty tz qw qx qy qz` per keyframe |
-| `sessions.json` | (with `save_patches`, a resumed run only) where each mapping run begins in `poses.txt`: `{"version": 1, "sessions": [{"first": 0, "count": 812}, {"first": 812, "count": 240}]}`. A save of a single run writes none and removes a stale one. Read back by `resume_mapping` and by the clean |
+| `sessions.json` | (with `save_patches`, a resumed run only) where each mapping run begins in `poses.txt`: `{"version": 1, "sessions": [{"first": 0, "count": 812}, {"first": 812, "count": 240}]}`. A single run has none |
 | `map_clean.recipe.json` | (with `save_patches` and `map_clean_enabled`) the cleaning status |
-| `octomap.bt` | written later by `clean_map` (with `map_clean_octomap`); a save deletes the previous one first |
-| `octomap_edits.json` | not written: the ground patches the console's editor saved (see Ground patches); a save leaves it |
+| `octomap.bt` | written later by `clean_map`, when asked for; a save with patches deletes the previous one |
+| `octomap_edits.json` | not written: the console's ground patches (see Ground patches); a save leaves it |
 | `octomap.raw.bt` | not written: `apply_octomap_edits`'s copy of the tree before patching; a save or a new tree deletes it |
 
 No file names the map or holds an absolute path, so a map directory can be renamed freely.
 
 **Rows of `poses.txt` are consecutive steps of one walk only within a session.** After a resume
-the saved map's keyframes come first and the new run's follow, indices in one sequence; between
-the two the robot was somewhere else. `sessions.json` is that boundary, and a reader that walks
-the track (the planner's stair and gap links) must break at it.
+the saved keyframes come first and the new run's follow in one sequence. `sessions.json` is the
+boundary, and a reader that walks the track must break at it, as the planner's stair links do.
 
 **A resumed run is saved as another map.** `save_maps` into the directory it was resumed from is
 refused: the save empties `patches/` before it writes, and those are the only copy of the saved
@@ -149,111 +153,71 @@ many **passed through** it (M), and rewrites `map.pcd` without two classes of po
   judgement needs the final loop-closed poses. Until the clean finishes, `map.pcd` is the raw save.
 - **Input is `patches/` + `poses.txt`**, not `map.pcd`, because rays need each scan's origin. No
   patches, no clean. `patches/` stay raw, so a rerun is idempotent.
-- **The floor band is exempt** from the sparse rule (the floor is sampled thinly), and the dynamic
-  rule starts only `floor_band_dynamic` above the floor, so feet are judged. The floor height is
-  taken per level from nearby keyframes, within `floor_radius`: the highest level at or below the
-  voxel. Where the voxel could be a person on the nearest keyframe's level (up to
-  `dynamic_max_height` above it), only levels with a keyframe within 3 m of the nearest one's
-  distance count, so a stair landing metres away does not become the floor of the corridor beside
-  it.
-- **Only points within `max_range` (20 m) are judged.** Farther points are kept, not removed. A
-  larger value judges sparse, far returns and long, error-prone rays, which removes real
-  structure; people near the path are judged from closer keyframes anyway.
-- **Rays stop at the floor** (`clip_below_floor`), so reflections under a glossy floor do not
-  carve away voxels below it.
-- **`octomap.bt`** (`map_clean_octomap`): the same scans in an `OcTree` at `voxel_size`, free space
-  as well as occupied, since a planner must tell observed-free from never-seen. It is filled in
-  the misses pass, which already ray-casts every scan. Space no ray reached (behind walls, under
-  the floor) has no node, i.e. is **unknown**. It agrees with the cleaned `map.pcd`: a removed
-  voxel is free if a ray passed through it (where a person stood) and unknown if none did (a
-  reflection outside a window). **A hit floor voxel stays occupied**, like the floor band's
-  exemption from the cleaning: the lidar sees the floor only at grazing angles, and the rays to
-  far floor points otherwise carve the near floor free (under the path only 31 % of the floor
-  columns were occupied on dp1f_1008_2_v2; 96 % with this). On dp1f_1008_2_v2 (2004 keyframes) it took the clean from
-  142 s to 208 s and its peak memory from 1.0 to 2.0 GB, for a 2.8 MB file. A tree that runs out of
-  memory is dropped and `map.pcd` is still cleaned.
-- **Floor fill** (`floor_fill_radius`, 3 m): even so, the floor 1-3 m from the path has gaps
-  (the shadows of shelves and walls, sampled too thinly), and a legged robot's planner needs ground
-  under every step. The tree (not `map.pcd`) gets those gaps closed at the height of the floor next
-  to them: a column within that radius of a keyframe on the same level, **enclosed** (hit floor or
-  an obstacle within 0.6 m on both sides along some line, so a pool or pit wider than 1.2 m stays a
-  hole), with space up to 0.5 m above seen free and empty and nothing hit up to 1 m below (a stair down, a drop). Enclosed, not grown outward:
-  grown outward it ran through doors, windows and glass fronts into fans of floor outside the
-  building. On dp1f_1008_2_v2 it adds 43 k voxels; of the columns with open space above, 89 % (1-2
-  m from the path) and 71 % (2-3 m) then have floor, from 72 % and 40 %. A hole no ray looked into
-  is not caught; hence the radius.
-- **The robot's own path** (`track_clear_radius`, `track_clear_height`, 2026-11-26). The ratio
-  cannot take someone who stood still for about as many scans as saw through them: on dp_1125
-  (M20, robot01) the operator stood at a stair foot the robot had just walked through, hit by
-  ~20 scans and seen through by 10–30, and the planner found the stair cut off from its floor;
-  a door shut on another pass is the same. But where the robot walked its body was, so within
-  the radius of the track, from the floor band up to the planner's body clearance, a voxel seen
-  through at least `dynamic_min_miss` times goes however often it was hit, and is free in the
-  tree. Only level stretches count (the track's height within 0.1 m over 8 keyframes either
-  side, segments under 1 m): on stairs and landings a keyframe's floor is not the tread under
-  the body. The radius stays under the body's half-width so that a wall stays with the passes
-  ~0.1 m apart, and the band starts above the floor band so that a kerb stays. A resumed map's
-  voxel that stands from a later run on is not cleared. What it cannot tell apart: something the
-  robot pushed aside or stepped over within the radius goes too. On dp_1125 (2430 keyframes) the
-  level-stretch test left 524 segments out, and the rule took the operator and the door and a
-  few single voxels, and no wall or tread.
-  `test/test_map_clean.cpp` holds a blocker that stood on the path after the robot passed.
-- **A resumed map is judged run by run where its runs disagree** (`sessions.json`). Counted over
-  every keyframe alike, something that arrived between two runs has a person's signature: hit by
-  the new run's few keyframes, seen through by every old one that looked at the empty spot. It
-  went from `map.pcd` and, as free space, from the tree the planner walks on. So H and M are also
-  kept per run, and a voxel the rule calls dynamic is **kept when it stands from some later run
-  on**: counting that run and the ones after it only, at least `sparse_min_hits` hits and not
-  dynamic. Such a voxel is set occupied in the tree, because the old misses hold its log-odds at
-  the clamp and two hits do not lift it back over the threshold.
-  - Something that **left** is still removed (no later hit to stand on), once the new run has
-    looked through it often enough. A person is removed in whichever run they walked.
-  - **A person who stood still for every scan a later run took of that place is a thing that
-    arrived**, and stays. One run has the same limit.
-  - One run, a map without `sessions.json` or with one that does not fit its `poses.txt`
-    (`sessions_warning` in the measurements) is cleaned exactly as before.
-  - On a 661-keyframe replay cut into two runs with nothing known to have changed between them,
-    641 of 94 995 dynamic voxels were kept this way (0.09 % of the map's points), a few per
-    place over 236 cells of 2 m: thin structure one run saw through and the other only hit. It added
-    1 s to a 71 s clean.
-  - A height error between the runs above the floor band (0.1 m) still puts one run's floor in
-    the other's dynamic band.
-  - `test/test_map_clean.cpp` runs the clean on a generated room with a crate that arrives,
-    leaves, or is there for two scans.
-- **Process model.** A detached child process (`posix_spawn`, own session, `nice`), so it survives
-  a mode switch and the OOM killer picks it before `pgo_node`. One clean runs per host (a `flock` on
+- **The floor** under a voxel is a nearby keyframe's (`lidar_height` below it, within
+  `floor_radius`), on the highest level at or below the voxel. The floor band is exempt from the
+  sparse rule, since the floor is sampled thinly; the dynamic rule starts already
+  `floor_band_dynamic` above the floor, so feet are judged.
+- **Only points within `max_range` are judged**; farther ones are kept. A larger value removes real
+  structure: far returns are sparse and long rays error-prone.
+- **Rays stop at the floor** (`clip_below_floor`), so reflections under a glossy floor do not carve
+  away voxels below it.
+- **The robot's own path** (`track_clear_radius`, `track_clear_height`). The ratio cannot take
+  someone who stood still for about as many scans as saw through them. On dp_1125 that was the
+  operator at a stair foot the robot had just left, and the planner found the stair cut off from
+  its floor. But where the robot walked nothing stood for good, so near its track a voxel seen
+  through `dynamic_min_miss` times goes however often it was hit. Only level stretches count: on
+  stairs a keyframe's floor is not the tread under the body. Something the robot pushed aside or
+  stepped over within the radius goes too.
+- **A resumed map is judged run by run where its runs disagree** (`sessions.json`). Over all
+  keyframes alike, something that arrived between two runs looks like a person: hit by the new
+  run's few scans, seen through by every old one. So a dynamic voxel is **kept when it stands from
+  some later run on**: over that run and the ones after it, at least `sparse_min_hits` hits and not
+  dynamic. Something that left is still removed. Limits: a person who stood still for every scan a
+  later run took of a place stays, and a height error between the runs above `floor_band_dynamic`
+  puts one run's floor in the other's dynamic band. A `sessions.json` that does not fit
+  `poses.txt` is ignored (`sessions_warning`).
+- **Process model.** A detached child process (own session, `nice`), so it survives a mode switch,
+  and the OOM killer picks it before `pgo_node`. One clean runs per host (a `flock` on
   `/dev/shm/syncai_pgo/clean_map.lock`). A new save into the same directory stops the old clean.
 
+`test/test_map_clean.cpp` runs these rules on a generated room.
+
+**`octomap.bt`** is the same scans in an `OcTree` at `voxel_size`, holding free space as well as
+occupied, since a planner must tell observed-free from never-seen (no node, **unknown**).
+
+- A removed voxel is free if a ray passed through it (where a person stood) and unknown if none did
+  (a reflection outside a window).
+- **A hit floor voxel stays occupied**: the grazing rays to far floor points otherwise carve the
+  near floor free. On dp1f_1008_2_v2, 31 % of the floor columns under the path were occupied
+  without this, 96 % with it.
+- **Floor fill** (`floor_fill_radius`): the floor 1–3 m from the path still has gaps, in the
+  shadows of shelves and walls. In the tree, not in `map.pcd`, a column near the path gets floor at
+  the height of the floor beside it when it is **enclosed** (floor or an obstacle within 0.6 m on
+  both sides), open above and with nothing hit up to 1 m below (a stair down). Grown outward
+  instead, it ran through doors and glass fronts. A pit wider than 1.2 m stays a hole; a narrower
+  one that no ray looked into is not caught.
+- A tree that runs out of memory is dropped and `map.pcd` is still cleaned. It about doubles the
+  clean's peak memory.
+
 **Status** is `map_clean.recipe.json`: `converting` → `ok` / `failed`, with `started_at`,
-`finished_at`, the `params` used and, on `ok`, the `measurements`; `octomap_written` says whether
-`octomap.bt` came with it (`octomap_error` says why not), `sessions` how many mapping runs the
-clean told apart, `session_kept_voxels` how many voxels a later run kept and
-`track_cleared_voxels` how many the path rule removed. A hard kill leaves it at
-`converting` with the raw map. **A 2D map made while it says `converting` came from the raw map**;
-redo it once it reads `ok`.
+`finished_at`, the `params` used and, on `ok`, the `measurements` (`Measurements` in
+`dynamic_removal/remover.hpp` lists them; `octomap_written` says whether the tree came with it and
+`octomap_error` why not). A hard kill leaves it at `converting` with the raw map. **A 2D map made
+while it says `converting` came from the raw map**; redo it once it reads `ok`.
 
 While it runs, `converting` also carries `"progress": {"stage": "misses", "fraction": 0.42}`,
-rewritten at most once a second: `fraction` is how much of the whole clean is done (0 to 1, never
-1 — `ok` says done), which is what the console's bar is drawn from; `stage` is `hits`, `misses`,
-`tree`, `map` or `write`, for a person reading the file. There is none before the clean has the
-host's lock, so a queued clean reads as `converting` with no progress. The stages' shares of the
-time are `overallFraction` in `recipe.cpp`, timed on one 3026-keyframe site with the tree (308 s
-on a dev machine: hits 3 s, misses 220 s, tree 11 s, map 74 s, write 1 s; the `misses` pass is
-about 70 % of it).
+rewritten at most once a second; `fraction` is of the whole clean and never 1. There is none while
+the clean waits for the host's lock. The stages' shares (`overallFraction` in `recipe.cpp`) are
+rough, so the bar runs unevenly.
 
-Run by hand to re-clean any save with `patches/` + `poses.txt`; with `--octomap 1` this is also
-how to convert one to `octomap.bt` offline. It rewrites `map.pcd` too, identically for the same
-params (it re-cleans from the raw patches). A bare `map.pcd` cannot be converted: without scan
+Run by hand to re-clean any save with `patches/` + `poses.txt`; with `--octomap 1` this also
+builds an `octomap.bt` for an older save. A bare `map.pcd` cannot be converted: without scan
 origins there is no free space.
 
-**A hand run starts from the map's own parameters**: the `params` of the `map_clean.recipe.json`
-already there (what `pgo_node` cleaned it with, the robot model's body among them), with the
-options given on the command line laid over them, so a bare `clean_map map/<name>` re-cleans an
-M20's map as an M20's. That includes the save's `octomap` choice: a map saved with its 3D map gets
-the tree rebuilt, `--octomap 0` to leave it out. The robot's body, `--min-range`,
-`--lidar-height` and `--track-clear-height`, has no default: on a directory with no sidecar (or
-one written before a key existed) the three must be given, and the tool exits 1 naming the one
-it lacks rather than clean around another robot's floor.
+**A hand run starts from the map's own parameters**, the `params` in its `map_clean.recipe.json`,
+with the command line's options laid over them; that includes the save's `octomap` choice. The
+robot's body (`--min-range`, `--lidar-height`, `--track-clear-height`) has no default: when the
+sidecar does not have it either, it must be given, or the tool exits 1.
 
 ```bash
 ros2 run syncai_mapping clean_map map/<name>
@@ -271,39 +235,31 @@ cat map/<name>/map_clean.recipe.json
 
 ### Ground patches
 
-The floor fill closes only enclosed gaps, and a floor no ray looked into stays unknown, so the
-planner refuses it — a corridor the lidar only glanced at, the far side of a hall. An operator who
-knows it is floor paints it in the console's ground editor, which the backend records as
-`map/<name>/octomap_edits.json`: absolute OcTree keys (16 bits an axis, the map origin at 32768)
-of the voxels to make floor, one per xy column, with the resolution they were painted on. The
-standalone viewer's export has the same shape. `apply_octomap_edits` is what puts them in the tree:
+A floor no ray looked into stays unknown, and the planner refuses it. An operator who knows it is
+floor paints it in the console's ground editor, which the backend records as
+`map/<name>/octomap_edits.json`: absolute OcTree keys of the voxels to make floor, one per xy
+column, with the resolution they were painted on. `apply_octomap_edits` puts them in the tree:
 
 ```bash
 ros2 run syncai_mapping apply_octomap_edits map/<name>            # [--clearance <m>] [--edits octomap_edits.json]
 # exit 0 ok · 1 usage · 2 no octomap.bt / no record / unreadable record · 3 failed
 ```
 
-- Each key becomes an occupied voxel, and the `clearance` (the planner's `body_clearance`)
-  above it is marked observed-free — the planner rejects a floor with unknown space over it
-  (`no_free_above` / `clearance_unknown`). A voxel already occupied in that band is left: a wall
-  foot or a shelf, which the planner then refuses on its own, rightly.
-- **The clearance is the robot's**, 0.6 m on a G23 and 0.8 m on an M20, and has no default here:
-  a patch cleared 0.6 m high is still refused by an M20's planner. Not given, it is the
-  `track_clear_height` in the map's `map_clean.recipe.json`, which each model's params file sets
-  to that same `body_clearance`; with no sidecar (or one from before that key) the tool exits 1
-  and asks for `--clearance`.
-- **It starts from `octomap.raw.bt` every time.** The first apply copies the clean's tree there;
-  later ones read it and rewrite `octomap.bt` (`.tmp` + rename), so the result is a function of
-  the record alone, a patch erased in the console really goes, and a rerun is idempotent. A new
-  save and a new tree from `clean_map` both delete the copy, since the old one would describe the
-  previous tree; `octomap_edits.json` stays, like `keepout.json` — the keys are that save's map
-  frame, so after a new mapping run into the same directory they are the operator's to redraw.
-  A resumed map keeps the saved map's frame, so a record copied to it (with `keepout.json`)
-  still names the same voxels; apply it once the new tree is there.
-- The record's `res` must be the tree's (exit 2 otherwise): keys index cells.
-- The planner loads the tree once at start, so a patched map needs the navigation session
-  restarted to take effect. Not yet: `clean_map` applying the record itself when it writes a new
-  tree, which would keep the patches through a re-clean.
+- Each key becomes an occupied voxel, and the `clearance` above it is marked observed-free, which
+  the planner needs over a floor. A voxel already occupied in that band is left.
+- **The clearance is the planner's `body_clearance` for the robot** (0.6 m on a G23, 0.8 m on an
+  M20). Not given, it is the `track_clear_height` in the map's `map_clean.recipe.json`, which is the
+  same value; without one the tool exits 1 and asks for `--clearance`.
+- **It starts from `octomap.raw.bt` every time**, the clean's tree, copied there by the first
+  apply. So a patch erased in the console really goes, and a rerun is idempotent. A new save and a
+  new tree delete the copy.
+- `octomap_edits.json` stays through a save, like `keepout.json`, but its keys are in the old map's
+  frame: after a new mapping run into the same directory it must be redrawn. A resumed map keeps
+  the saved map's frame, so there a copied record still fits.
+- The record's `res` must be the tree's (exit 2 otherwise).
+- The planner reads the tree at start and on `planner_server/Octo3D/load_map`, so call that (or
+  restart the navigation session) after patching. A re-clean writes a fresh tree without the
+  patches: apply them again.
 
 `test/test_octomap_edits.cpp` covers reading the record and these rules on small synthetic trees.
 
@@ -362,58 +318,34 @@ following, tens of seconds on a large map:
 A failure of 2-4 leaves the node `IDLE` with nothing loaded. After step 2 pointlio has been reset
 all the same, which is harmless while idle.
 
-- **The saved keyframes are frozen.** They are constants: never given to iSAM2, never written.
-  The map frame is the saved map's, bit for bit, so waypoints, `keepout.json` and
-  `octomap_edits.json` made in it stay valid. The price is that the saved map's own drift is not
-  corrected by the new data; the new run is pulled onto it.
+- **The saved keyframes are frozen**: never given to iSAM2, never written. The map frame is the
+  saved map's, bit for bit, so waypoints, `keepout.json` and `octomap_edits.json` stay valid. The
+  price is that the saved map's own drift is not corrected; the new run is pulled onto it.
 - **What ties the run to them**: its first keyframe is held where the alignment put it
-  (`resume_anchor_*`), and every loop against a saved keyframe is a unary factor on the new one
-  (`PlanarAnchorFactor`: the planar loop measurement with a fixed target). Such loops skip the
-  time gate (a saved keyframe is from another run) and their drift gate counts the path since the
-  run began. They start with the run's first keyframes and recur every `loop_search_period` while
-  the robot is on mapped ground.
-- **The run takes the saved map's up.** Both frames are gravity-aligned, but each by its own
-  static IMU initialisation, and two of those do not agree: on robot01 two runs begun 85° apart
-  in heading levelled themselves 0.76° apart, where two begun at one pose differed by 0.08°
-  (an error of about half a degree that turns with the sensor: an accelerometer bias by its
-  signature, not measured as one). So the alignment is the whole `map ← odom` transform, the
-  registration's roll / pitch included (reported as `tilt_residual_deg`), and each new
-  keyframe's tilt anchor holds it to the saved map's up, not to pointlio's own. Dropping that
-  tilt, as this did at first, left the new run leaning on the saved map by 1 cm a metre: on that
-  replay (`record/resume_a` + `resume_b`, 71 + 146 keyframes) the floor both runs saw differed
-  by more than 3 cm in 56 % of its 0.5 m cells, 17 % with the tilt kept, and new keyframes more
-  than 3 m from the start sat 2.9 cm under the saved ones beside them, 0.4 cm now. Above
-  `resume_max_tilt_deg` the resume is refused: that much is a registration gone wrong.
-- **Height is otherwise pointlio's.** What one registration leaves of that tilt, and pointlio's
-  own drift in z (2-3 cm over the 45 m of that replay), stay in: loops are planar. Every loop
-  against a saved keyframe logs its `registered dz`. `resume_loop_z_sigma_m > 0` makes such a
-  loop also hold its keyframe's height (`HeightPriorFactor`); it is off, because on that replay
-  the six such loops' dz scattered by about 1.5 cm, the size of what they would correct.
+  (`resume_anchor_*`), and a loop against a saved keyframe holds the new one to it
+  (`PlanarAnchorFactor`). See Loop verification for how such loops are searched.
+- **The run takes the saved map's up.** Each run levels itself by its own static IMU
+  initialisation, and two of those do not agree: on robot01 two runs begun 85° apart in heading
+  were 0.76° apart. So the alignment keeps the registration's roll / pitch (reported as
+  `tilt_residual_deg`), and every new keyframe is held to the saved map's up. Without that the new
+  run leaned by 1 cm a metre. Above `resume_max_tilt_deg` the resume is refused: that much is a
+  registration gone wrong.
+- **Height is otherwise pointlio's**: loops are planar. Every loop against a saved keyframe logs its
+  `registered dz`; `resume_loop_z_sigma_m > 0` makes it also hold the height. It is off, because on
+  the replay the dz scattered (about 1.5 cm) by as much as it would correct.
 - **Without a hint, the localizer's last pose comes first.** `syncai_localizer` saves its last
-  trusted pose during navigation (`config/state/<robot_id>/last_pose.json`: the map's directory
-  name and the lidar body's x / y / yaw in it, the parked pose included once the robot has stood
-  for 5 s). After "navigate on the map, switch to mapping, resume" the robot stands where that
-  file says, so the caller needs no pose. Used only when the file is for the map being resumed,
-  and never trusted by itself: the robot must register within `resume_last_pose_radius_m` /
-  `resume_last_pose_yaw_deg` of it (1 m / 20°, with none of a hint's slack), because a pose a
-  localizer saved is right to centimetres or it is stale. A robot driven in the mapping session
-  or carried since then fails that and **the whole map is searched instead**; unlike a caller's
-  hint, a stale file does not fail the call. The response's `method` is `METHOD_LAST_POSE` when
-  it was used. On the `resume_a` + `resume_b` replay: one registration and 5.8 s with the file,
-  8.7 s with a stale one (ten registrations more), the same pose to 0.3 mm either way.
-  `resume_use_last_pose: false` always searches. It is another package's file: its fields are
-  read in `pgos/last_pose_file`, and `mapping.launch.py` derives its path as
-  `localizer.launch.py` does. One risk it adds: a stale pose within a metre of a place that
-  looks like the one the robot now stands in registers there, and nothing asked a person.
+  trusted pose during navigation to `config/state/<robot_id>/last_pose.json`, so after "navigate on
+  the map, switch to mapping, resume" the caller needs no pose. It is used only when the file is
+  for the map being resumed, and the robot must register within `resume_last_pose_radius_m` /
+  `resume_last_pose_yaw_deg` of it. A stale file does not fail the call: **the whole map is
+  searched instead**. One risk: a stale pose within a metre of a place that looks like the robot's
+  registers there. `resume_use_last_pose: false` always searches.
 - **A place that looks like another one is refused, not guessed** (global search only): a second
   passing registration elsewhere, scoring within `resume_ambiguity_ratio` of the best. A hint
-  settles it. A hint that does not register fails the call and is never retried as a global
-  search.
+  settles it. A caller's hint that does not register fails the call and is never retried as a
+  global search.
 - **`reset_mapping` during a resumed run starts a new, empty map**; it does not go back to the
   start of the resume. `dropped_key_poses` counts the run's own keyframes.
-- **Not yet, and it matters**: the planner reads `poses.txt` as one walk. Until it breaks the
-  track at `sessions.json`, a resumed map can lay a stair or gap link across the jump between
-  its sessions, so do not navigate on one. The clean does read it (see Cleaning map.pcd).
 
 `test/test_resume_mapping.cpp` (the frozen keyframes, the loops against them, the factors) and
 `test/test_session_aligner.cpp` (hint, a measured hint and a stale one, global search, look-alike
@@ -422,48 +354,39 @@ trip and `test/test_last_pose_file.cpp` the localizer's file.
 
 ### Threading
 
-`src/apps/pgo_node.cpp` runs a 3-thread `MultiThreadedExecutor`:
+`src/apps/pgo_node.cpp` runs a 4-thread `MultiThreadedExecutor`:
 
 - the default group: the timer, both subscriptions, the status timer and `save_maps`, serialised;
 - a second group: `start_mapping`, `resume_mapping` and `reset_mapping`, which block on the
   `ResetLIO` call (the resume also on its load, scans and alignment);
-- a third group: the `ResetLIO` client, so its response arrives while the caller waits.
+- a third group: the `ResetLIO` client, so its response arrives while the caller waits;
+- a fourth, only with `PGO_AHRS_TOPIC` (see Experiments): that subscription.
 
-`m_pgo_mutex` guards the pose graph; the timer and `save_maps` hold it for their whole body,
-start, resume and reset only around the pause and the rebuild (never while waiting on pointlio).
-A resume must not hold it while it waits for its scans either: the timer takes it on the thread
-that also delivers the pairs. The run state and counters are atomics. The map merge runs on its
-own thread from a copy of the keyframes.
+`m_pgo_mutex` guards the pose graph. The timer and `save_maps` hold it for their whole body; start,
+resume and reset only around the pause and the rebuild, **never while waiting** on pointlio or on
+the scans, which the timer's own thread delivers. The map merge runs on its own thread from a copy
+of the keyframes.
 
 ## Parameters
 
 From `params/mapping_params.yaml` (keyed `/**/pgo_node:`), then the robot model's
-`params/models/<robot_model>.yaml` under the same key (2026-11-24, the layout
-`syncai_driver_manager` has). Read once at startup and on every reset; `ros2 param set`
-afterwards has no effect. A missing or misspelt key falls back to the default silently, except
-the three below that have none.
+`params/models/<robot_model>.yaml` and, for some lidars, a source file, under the same key. Read
+once at startup; `ros2 param set` has no effect. A missing or misspelt key falls back to the
+default silently, except the three below that have none.
 
-**Per model.** The launch reads `[system] robot_model` from the system INI (`g23` when the key
-is absent) and loads `params/models/<robot_model>.yaml` after the shared file. The keys
-that depend on the robot's body, `map_clean_min_range`, `map_clean_lidar_height` and
-`map_clean_track_clear_height`, are in the model files only and have **no default in the node**:
-the launch refuses a model with no file, and `pgo_node` refuses to start when one of the three
-is unset, naming it. A default would be one robot's, and another mapping on it would clean its
-floor 10+ cm off and look healthy. `clean_map` and `apply_octomap_edits` run by hand have none
-either: they take the body from the map's own sidecar (see "Cleaning map.pcd"). `g23.yaml` holds
-the values the shared file had;
-`m20.yaml` (DEEP Robotics Lynx M20) the lidar height measured on robot01 (0.60 m: the floor
-0.55–0.58 m below the vendor's merged cloud, its IMU 0.0435 m above that) and the G23's body
-cut-off as a first guess. A new model's file needs a colcon build before a launch sees it.
-`map_clean_lidar_height` must equal the lidar height the Workspace's nav params carry for the
-same model.
+**Per model.** The launch reads `[system] robot_model` from the system INI (`g23` when absent) and
+refuses a model with no file. The keys that are the robot's body, `map_clean_min_range`,
+`map_clean_lidar_height` and `map_clean_track_clear_height`, are in the model files only and have
+**no default in the node**, which refuses to start without one: another robot's value would clean
+every map around the wrong floor and look healthy. `map_clean_lidar_height` must equal the lidar
+height the Workspace's nav params carry for the same model. A new file needs a colcon build before
+a launch sees it.
 
 **Per lidar source.** `[sensor.lidar] source` in the INI says which lidar the robot carries.
-`mid360`, `mid360s` and `robosense` are the models' own lidars and add nothing; for any other the launch also loads
-`params/models/<robot_model>/<source>.yaml` after the model's file, and refuses to start without
-it. The M20's `seyond` (its two Seyond lidars with seyond1's IMU in place of the RoboSense and
-`/IMU`) sets `map_clean_lidar_height` 0.68: Point-LIO's body frame is then that IMU, 0.0776 m
-above the vendor's.
+`mid360`, `mid360s` and `robosense` are the models' own lidars and add nothing; for any other the
+launch also loads `params/models/<robot_model>/<source>.yaml` after the model's file, and refuses
+to start without it. The M20's `seyond` (its two Seyond lidars, with seyond1's IMU as Point-LIO's
+body frame) sets `map_clean_lidar_height`.
 
 | Parameter | Default | Notes |
 |---|---|---|
@@ -509,9 +432,9 @@ above the vendor's.
 | `map_clean_enabled` | `true` | spawn `clean_map` after a save with patches |
 | `map_clean_voxel_size` | `0.1` | m |
 | `map_clean_max_range` / `map_clean_min_range` | `20.0` / none: `0.5` G23, `0.5` M20 (model file) | m, judging range / robot-body cut-off. Points outside are not judged and stay in `map.pcd`. `max_range` is not the lidar's range; keep it below it |
-| `map_clean_lidar_height` | none: `0.481` G23, `0.60` M20 (model file) | m, Point-LIO's body frame (the IMU) above the floor; also rebuilds a hint-less resume's keyframe z from the localizer's `ground_z` |
-| `map_clean_floor_band` | `0.25` | m, band around the floor exempt from both rules |
-| `map_clean_floor_band_dynamic` | `0.1` | m, the dynamic rule's own exemption: above this the rule applies inside `floor_band` too. People's feet and ankles sit 0.1–0.25 m up and stayed in the map at every stop (dp1f_1012: the operator's, seen once from 3 m ahead, passed through 30–40 times); the floor itself lies within a voxel of the local floor |
+| `map_clean_lidar_height` | none: `0.481` G23, `0.60` M20 (model file) | m, Point-LIO's body frame (the IMU) above the floor (`0.68` with `seyond`); also rebuilds a hint-less resume's keyframe z from the localizer's `ground_z` |
+| `map_clean_floor_band` | `0.25` | m, band around the floor exempt from the sparse rule |
+| `map_clean_floor_band_dynamic` | `0.1` | m, the dynamic rule starts this far above the floor, inside `floor_band`, so that feet and ankles go too |
 | `map_clean_floor_radius` | `10.0` | m, keyframes within this set a cell's floor |
 | `map_clean_dynamic_max_height` | `2.0` | m, top of the people window |
 | `map_clean_dynamic_miss_ratio` / `map_clean_dynamic_min_miss` | `2.0` / `3` | dynamic rule; `min_miss` is an **int**, `<= 0` = off |
@@ -523,8 +446,19 @@ above the vendor's.
 | `map_clean_floor_fill_radius` | `3.0` | m, infer floor in `octomap.bt` this far from the path; `<= 0` = off |
 | `map_clean_nice` | `10` | **int**, the clean's nice value |
 
-Every value is a double unless marked int or string (the `true` / `false` switches are bools). **Write doubles with a decimal point** (`10.0`): a bare
-`10` for a double, or `5.0` for an int, kills the node at startup.
+Every value is a double unless marked int or string (the `true` / `false` switches are bools).
+**Write doubles with a decimal point** (`10.0`): a bare `10` for a double, or `5.0` for an int,
+kills the node at startup.
+
+### Experiments
+
+Two environment variables of `pgo_node`, off when unset and not parameters yet. Both are for
+replays: neither has a test.
+
+| Variable | Effect |
+|---|---|
+| `PGO_LOOP_Z_SIGMA=<m>` | each loop within the run also holds the z difference its registration found, with this sigma. No robust kernel: one wrong loop's height pulls the map |
+| `PGO_AHRS_TOPIC=<topic>` | a keyframe's tilt prior takes its up from this `sensor_msgs/Imu`'s orientation (the M20's `/IMU`), averaged within 50 ms, instead of Point-LIO's. Not in a resumed run; a message without an attitude is ignored |
 
 ### Loop verification
 
@@ -537,8 +471,7 @@ candidates and GICP-registers the current keyframe onto an 11-keyframe submap ar
   `loop_search_radius` + 3 × `loop_gicp_max_corr_dist`, the coarse stage's reach
   (`loop_radius_drift_scaled`). Nearest first, up to `loop_max_candidates`, each more than a
   submap apart; the one with the best inlier ratio wins. One beyond `loop_search_radius` is
-  registered coarse to fine like a Scan Context one. A fixed 1 m radius never saw a revisit that
-  had drifted further, although the gate would have accepted it (5 m after 100 m).
+  registered coarse to fine like a Scan Context one.
 - **Scan Context** (`loop_sc_enabled`), only when no radius candidate passed. It compares
   gravity-levelled scan descriptors instead of positions, so it finds a revisit after more drift
   than the radius search reaches. Its yaw estimate seeds a coarse GICP (3× voxel, 3×
@@ -549,8 +482,8 @@ candidates and GICP-registers the current keyframe onto an 11-keyframe submap ar
   `loop_max_drift_ratio` of the path driven since the target. Look-alike places (symmetric
   corridors, the far side of a hall) align with a good inlier ratio but ask for a jump of their
   separation; Scan Context only considers targets this gate could pass.
-- **Planar, robust loop edge.** A 6-DOF loop edge bent the chain and produced a double floor, so
-  there is none: the `PlanarLoopFactor` corrects only world x / y / yaw and leaves z / roll /
+- **Planar, robust loop edge.** A 6-DOF loop edge bends the chain into a double floor, so the
+  `PlanarLoopFactor` corrects only world x / y / yaw and leaves z / roll /
   pitch to the gravity-aligned odometry. It carries a Huber kernel, and the update iterates until
   the newest keyframe settles.
 - **Against a resumed map** the same search runs over the saved keyframes too, with three

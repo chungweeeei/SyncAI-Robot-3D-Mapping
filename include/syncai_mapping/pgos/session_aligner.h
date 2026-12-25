@@ -29,20 +29,14 @@ namespace syncai_mapping
  * may stand metres off the old track, and the place may have been passed several times -- and
  * the best registration that passes its gates wins.
  *
- * A refusal is the point of doing this before the run rather than trusting the first loop.
  * GLOBAL only: a second passing registration somewhere else, scoring within ambiguity_ratio of
  * the best, is a place that looks like another one. Refused, never guessed; a hint resolves it.
- * A hint is not tested this way (the caller has said which one it is), and a hint that fails is
- * not retried globally: it usually means the operator and the robot disagree.
+ * A hint that fails is not retried globally: the operator and the robot disagree.
  *
- * THE REGISTRATION'S ROLL / PITCH IS KEPT: the result is the whole map <- odom transform, not a
- * rotation about z. Both frames are gravity-aligned, but each by its own static IMU
- * initialisation, and those agree only to a fraction of a degree; dropped, that tilt leaves the
- * new run leaning on the saved map by about 1 cm a metre (README, "Resuming a saved map", has
- * the measurement). The saved map is the one that cannot move, so its up is the run's
- * (PoseGraphOptimizer::loadPrior takes it from this transform). The tilt is reported, and above
- * max_tilt_deg the alignment fails: by then the registration is more likely wrong than the
- * levelling that far off.
+ * The registration's roll / pitch is KEPT: the result is the whole map <- odom transform, not a
+ * rotation about z. Each run levels itself by its own static IMU initialisation, and dropping the
+ * difference leaves the new run leaning on the saved map, about 1 cm a metre (README, "Resuming a
+ * saved map"). The tilt is reported, and above max_tilt_deg the alignment fails.
  *
  * ROS-free. Every threshold here is a first guess, to be calibrated on replays from the attempts
  * the result lists.

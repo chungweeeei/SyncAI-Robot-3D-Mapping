@@ -54,6 +54,9 @@ find_package(octomap REQUIRED)
 # Header-only, from apt.
 find_package(nlohmann_json 3.2.0 REQUIRED)
 
+# Every target here, the tests included. No library is exported, so none carries it.
+include_directories(include)
+
 set(SYNCAI_MAPPING_DEPS
   rclcpp
   std_msgs
@@ -71,24 +74,16 @@ set(SYNCAI_MAPPING_DEPS
 # Split so pgo_node links neither OctoMap nor the ray-cast: it only writes the
 # "converting" sidecar and spawns clean_map.
 add_library(dynamic_removal_recipe STATIC src/dynamic_removal/recipe.cpp)
-target_include_directories(dynamic_removal_recipe PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
 target_link_libraries(dynamic_removal_recipe PRIVATE nlohmann_json::nlohmann_json)
 
 # sessions.json, where each mapping run begins in poses.txt. Its own library
 # because both sides of a save read it: pgos (resume_mapping) and the cleaner,
 # which must not link the pose graph.
 add_library(map_sessions STATIC src/pgos/sessions.cpp)
-target_include_directories(map_sessions PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
 target_link_libraries(map_sessions PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(dynamic_removal STATIC src/dynamic_removal/remover.cpp)
 target_include_directories(dynamic_removal PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
   ${OCTOMAP_INCLUDE_DIRS}
   ${EIGEN3_INCLUDE_DIR}
   ${PCL_INCLUDE_DIRS})
@@ -100,10 +95,7 @@ target_link_libraries(clean_map dynamic_removal dynamic_removal_recipe)
 # ---- Ground patches: the console's octomap_edits.json applied to octomap.bt --
 # Its own library: OctoMap and JSON, no PCL, so the tool builds standalone.
 add_library(dynamic_removal_edits STATIC src/dynamic_removal/edits.cpp)
-target_include_directories(dynamic_removal_edits PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
-  ${OCTOMAP_INCLUDE_DIRS})
+target_include_directories(dynamic_removal_edits PUBLIC ${OCTOMAP_INCLUDE_DIRS})
 target_link_libraries(dynamic_removal_edits
   PUBLIC ${OCTOMAP_LIBRARIES}
   PRIVATE nlohmann_json::nlohmann_json)
@@ -126,8 +118,6 @@ add_library(pgos STATIC
   src/pgos/session_aligner.cpp
 )
 target_include_directories(pgos PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
   ${EIGEN3_INCLUDE_DIR}
   ${PCL_INCLUDE_DIRS})
 # small_gicp::small_gicp carries OpenMP; without it its pragmas are silently
@@ -146,8 +136,6 @@ target_link_libraries(pgos PRIVATE nlohmann_json::nlohmann_json)
 # the clean_map processes the node starts (POSIX only).
 add_library(map_cloud_handoff STATIC src/map_cloud_handoff.cpp)
 target_include_directories(map_cloud_handoff PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>
   ${EIGEN3_INCLUDE_DIR}
   ${PCL_INCLUDE_DIRS})
 target_link_libraries(map_cloud_handoff
@@ -155,9 +143,6 @@ target_link_libraries(map_cloud_handoff
   PRIVATE nlohmann_json::nlohmann_json)
 
 add_library(map_clean_launcher STATIC src/map_clean_launcher.cpp)
-target_include_directories(map_clean_launcher PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
 
 add_executable(pgo_node
   src/apps/pgo_node.cpp
