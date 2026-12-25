@@ -12,10 +12,8 @@ namespace syncai_mapping
  * Writes every keyframe's body cloud, in its global pose, as one binary PCD at `path`: the same
  * bytes pcl::io::savePCDFileBinary writes for the merged cloud, without ever holding the merge.
  *
- * Never the merge in memory: that is a full world-frame copy of every keyframe (32 B a point, as
- * large as the keyframes themselves) on top of them, at the moment a run is largest and an OOM
- * loses it. The point count is summed first, so the header is exact before any data, and each
- * keyframe is transformed into one reused buffer and appended: the extra memory is one keyframe.
+ * The merge would be a second copy of every keyframe at the moment a run is largest and an OOM
+ * loses it. The point count is summed first, so the header is exact before any data.
  *
  * Atomic: written to `<path>.save.tmp`, then renamed over `path`, so a failure or a kill leaves
  * the previous file (or none), never a truncated one. Not `<path>.tmp`, which is clean_map's.
@@ -32,10 +30,8 @@ void writeMergedMapPcd(
  *   sessions.json     only for a map of more than one mapping run (a resumed one), see below
  *
  * `session_starts` holds the index of each run's first keyframe, ascending, the first 0
- * (PoseGraphOptimizer::sessionStarts()). poses.txt is one sequence across the runs, and its
- * readers (the planner's stair links above all) take consecutive rows for consecutive steps of
- * one walk, which is false across a run boundary: the robot was carried, or walked unmapped, to
- * where the next run began. sessions.json is that boundary on disk:
+ * (PoseGraphOptimizer::sessionStarts()). Consecutive rows of poses.txt are consecutive steps of
+ * one walk only within a run; sessions.json is that boundary on disk:
  *
  *   {"version": 1, "sessions": [{"first": 0, "count": 812}, {"first": 812, "count": 240}]}
  *

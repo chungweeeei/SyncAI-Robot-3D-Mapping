@@ -6,17 +6,10 @@
 // <dir>/octomap_edits.json and applied here. Run by apply_octomap_edits
 // (src/apps/apply_octomap_edits.cpp); the README's "Ground patches" has the rules.
 //
-// The lidar sees the floor only at grazing angles, and the clean's floor fill
-// closes only enclosed gaps, so a floor no ray looked into stays unknown and
-// the planner refuses it. An operator who knows it is floor marks it; this
-// makes the mark the planner's: the voxel occupied and the body clearance
-// above it observed-free, which is what the surface rules of
-// syncai_global_planner's Octo3D need (no_free_above / clearance_unknown
-// otherwise).
-//
-// The tree as the clean wrote it is kept as octomap.raw.bt the first time,
-// and every apply starts from it, so a patch erased in the console really
-// goes and a rerun is idempotent.
+// A patch is what the surface rules of syncai_global_planner's Octo3D need to
+// stand somewhere: the voxel occupied and the body clearance above it
+// observed-free. Every apply starts from octomap.raw.bt, the tree as the clean
+// wrote it, so a rerun is idempotent.
 //
 // No OctoMap or JSON header here: like remover.hpp, so a caller that only
 // wants the file names links neither library.
@@ -26,9 +19,10 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
-#include <stdexcept>
 #include <string>
 #include <vector>
+
+#include "syncai_mapping/dynamic_removal/remover.hpp"
 
 namespace syncai_mapping::dynamic_removal::edits
 {
@@ -81,13 +75,8 @@ struct Measurements
   bool raw_kept = false;  // octomap.raw.bt was written by this run
 };
 
-// No tree, no record, or a record this build cannot read; its own type so
-// the CLI exits 2, not 3.
-class InputError : public std::runtime_error
-{
-public:
-  using std::runtime_error::runtime_error;
-};
+// No tree, no record, or a record this build cannot read.
+using dynamic_removal::InputError;
 
 // Parse <dir>/<file>; throws InputError naming the file relative to dir.
 Edits read(const std::filesystem::path & dir, const std::string & file = kEditsFile);

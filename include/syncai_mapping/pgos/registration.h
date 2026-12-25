@@ -22,7 +22,7 @@ M3D yawRotation(double yaw);
 M4D toMatrix(const M3D & r, const V3D & t);
 CloudType::Ptr voxelized(const CloudType::Ptr & cloud, double resolution);
 
-// Same settings as syncai_localizer's refine stage. setNumThreads() must precede the first
+// Same settings as syncai_localizer's refine stage but the stop test. setNumThreads() must precede the first
 // setInputTarget() (the kd-tree builder reads it), so this is called once, on a new object.
 void configureGicp(
   GicpRegistration & gicp, int num_threads, int num_neighbors, double max_corr_dist);
@@ -37,10 +37,8 @@ struct RegistrationGates
   double min_inlier_ratio = 0.6;
   double score_tresh = 0.15;
   double min_xy_info_ratio = 0.0;
-  // Whether a stage that ran out of iterations is a rejection. GICP's stop test is a step under
-  // a micrometre, which a registration can circle above for all 50 iterations while sitting on
-  // the answer. A loop takes that as a rejection, as it always has: the next keyframe brings
-  // another candidate. The session alignment cannot afford to lose the right candidate that way
+  // Whether a stage that did not meet GICP's stop test (configureGicp) is a rejection. A loop
+  // takes it as one: the next keyframe brings another candidate. The session alignment cannot afford to lose the right candidate that way
   // (the look-alike test needs it among the passed), so there the gates below judge whatever the
   // last iteration left.
   bool require_convergence = true;

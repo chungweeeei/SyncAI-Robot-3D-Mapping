@@ -6,11 +6,8 @@
 #include <gtsam/nonlinear/Values.h>
 #include <gtsam/slam/BetweenFactor.h>
 #include <gtsam/slam/PriorFactor.h>
-#include <pcl/common/transforms.h>
-#include <pcl/filters/voxel_grid.h>
-#include <pcl/kdtree/kdtree_flann.h>
-#include <small_gicp/pcl/pcl_registration.hpp>
 
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -68,7 +65,7 @@ struct LoopPair
 struct PoseGraphOptimizerConfig
 {
   double keyframe_delta_deg = 10;
-  double keyframe_delta_m = 1.0;
+  double keyframe_delta_m = 0.5;
   double loop_search_radius = 1.0;
   double loop_time_tresh = 60.0;
   double loop_score_tresh = 0.15;
@@ -100,7 +97,7 @@ struct PoseGraphOptimizerConfig
   double keyframe_tilt_sigma_deg = 0.5;
   int loop_submap_half_range = 5;
   double loop_submap_resolution = 0.1;
-  double loop_search_period = 10.0;
+  double loop_search_period = 5.0;
 
   // Robust kernel on every loop factor: "huber", "cauchy" or "none", so one wrong loop that
   // passed verification cannot pull the chain with a force growing with its error. The scale is
@@ -191,11 +188,7 @@ struct LoopCandidateReport
   bool scan_context = false;  // false = radius search
   bool coarse = false;        // registered coarse to fine (Scan Context, or a far radius one)
   double sc_dist = 0.0;       // only with scan_context
-  bool converged = false;
-  double fitness = 0.0;
-  double overlap_ratio = 0.0;
-  double inlier_ratio = 0.0;
-  double xy_info_ratio = 0.0;
+  RegistrationReport registration;
   double correction_m = 0.0;  // xy distance the loop moves the current keyframe
   double allowed_m = 0.0;     // what the drift gate allowed
   bool accepted = false;      // passed every gate (the best one becomes the loop)
@@ -239,11 +232,10 @@ public:
   // empty. What writeKeyframes() takes.
   const std::vector<size_t> & sessionStarts() const { return m_session_starts; }
 
-  bool isKeyPose(const PoseWithTime & pose);
+  bool isKeyPose(const PoseWithTime & pose) const;
 
   bool addKeyPose(const CloudWithPose & cloud_with_pose);
 
-  bool hasLoop() { return m_cache_pairs.size() > 0; }
   // Loops accepted by the last searchForLoopPairs(); valid until smoothAndUpdate() consumes them.
   const std::vector<LoopPair> & pendingLoops() const { return m_cache_pairs; }
 
@@ -251,7 +243,6 @@ public:
 
   void smoothAndUpdate();
 
-  CloudType::Ptr getSubMap(int idx, int half_range, double resolution);
   // Every candidate the last searchForLoopPairs() verified, accepted or not.
   const std::vector<LoopCandidateReport> & lastCandidates() const { return m_last_candidates; }
   // Extra iSAM2 update() steps the last smoothAndUpdate() took to settle a loop (0 without one).
@@ -266,8 +257,8 @@ public:
     m_key_poses.back().preview_cloud = preview;
   }
 
-  M3D offsetR() { return m_r_offset; }
-  V3D offsetT() { return m_t_offset; }
+  const M3D & offsetR() const { return m_r_offset; }
+  const V3D & offsetT() const { return m_t_offset; }
 
 private:
   // A keyframe to verify the current one against, and the initial pose of the current body cloud
@@ -289,12 +280,17 @@ private:
   bool verifyCandidate(
     size_t cur_idx, const LoopCandidate & candidate, LoopCandidateReport & report,
     M4D & correction);
-  LoopPair makeLoopPair(size_t cur_idx, size_t loop_idx, const M4D & correction, double score);
+  LoopPair makeLoopPair(
+    size_t cur_idx, size_t loop_idx, const M4D & correction, double score) const;
+  // The keyframes within half_range of `idx`, of its own run only, in the map frame.
+  CloudType::Ptr getSubMap(int idx, int half_range, double resolution) const;
   gtsam::SharedNoiseModel robustify(const gtsam::SharedNoiseModel & model) const;
   // Path (m) the run has driven between `target` and `cur`, what the drift gate scales with. A
   // loaded keyframe has no place on this run's path: the drift against it is whatever the run
   // has accumulated since its alignment, so the whole of cur.travelled.
   double pathSince(const KeyPoseWithCloud & cur, size_t target) const;
+  // The xy correction the drift gate allows a loop from `cur` to `target`.
+  double allowedCorrection(const KeyPoseWithCloud & cur, size_t target) const;
   // Whether `target` is old enough to close a loop with `cur` (loop_time_tresh). A loaded
   // keyframe has no stamp and is from another run: always.
   bool pastTimeGate(const KeyPoseWithCloud & cur, size_t target) const;
@@ -318,9 +314,9 @@ private:
   std::shared_ptr<gtsam::ISAM2> m_isam2;
   gtsam::Values m_initial_values;
   gtsam::NonlinearFactorGraph m_graph;
-  small_gicp::RegistrationPCL<PointType, PointType> m_gicp;
-  // The coarse stage of a Scan Context candidate (see loop_sc_enabled).
-  small_gicp::RegistrationPCL<PointType, PointType> m_gicp_coarse;
+  GicpRegistration m_gicp;
+  // The coarse stage, for a Scan Context candidate or a far radius one.
+  GicpRegistration m_gicp_coarse;
   std::vector<LoopCandidateReport> m_last_candidates;
   int m_last_loop_iterations = 0;
 };

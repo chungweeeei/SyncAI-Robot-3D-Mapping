@@ -9,9 +9,8 @@ namespace syncai_mapping
 /**
  * The pose syncai_localizer last saved (SyncAI-Robot-Workspace, localizers/last_pose_store.h):
  * `config/state/<robot_id>/last_pose.json`, written during navigation from every trusted
- * registration, at most every few seconds, the parked pose included once the robot has stood for
- * that long. It is where the robot was when the nav session ended, which is where it still is
- * when the operator switches to mapping to resume the map they were navigating on.
+ * registration, at most every few seconds. So it is where the robot was when the nav session
+ * ended.
  *
  *   {"map": "dp", "x": .., "y": .., "ground_z": .., "yaw": .., "saved_at": "<UTC>"}
  *

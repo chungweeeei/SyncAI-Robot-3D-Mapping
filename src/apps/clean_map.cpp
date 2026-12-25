@@ -7,11 +7,9 @@
 // map_clean.recipe.json itself, so its outcome survives the node that
 // started it.
 //
-// The parameters are the ones that map's map_clean.recipe.json records (what
-// it was last cleaned with: pgo_node's, the robot model's body among them),
-// then the options given here. Without a sidecar the robot's body (min range,
-// lidar height, track clear height) must be given: it has no default, since
-// any default is one robot's and cleans another's map around the wrong floor.
+// The parameters are the ones that map's sidecar records, then the options
+// given here. Without a sidecar the robot's body must be given: it has no
+// default, since any default cleans another robot's map around the wrong floor.
 //
 // Exit codes: 0 ok, 1 usage, 2 no usable input (poses.txt / patches/),
 // 3 clean or write failed, 4 interrupted (SIGTERM / SIGINT).
@@ -220,9 +218,8 @@ int main(int argc, char ** argv)
   std::cout << "[clean_map] parameters: "
             << (from_sidecar ? std::string(recipe::kSidecarFile) + "'s" : "the defaults") << ", "
             << options.size() << " option(s) on top" << std::endl;
-  const int nice_value = run.nice_value;
-  const std::string lock_path = run.lock_path;
-  std::string started_at = run.started_at;
+  if (run.started_at.empty()) run.started_at = recipe::isoUtcNow();
+  const std::string & started_at = run.started_at;
 
   // The pane stdout/stderr came from may be gone (a mode switch kills the
   // session): a write to a dead pty must be an ignorable EIO, not a SIGPIPE.
@@ -235,9 +232,8 @@ int main(int argc, char ** argv)
   sa.sa_flags = 0;  // no SA_RESTART: see takeLock
   sigaction(SIGTERM, &sa, nullptr);
   sigaction(SIGINT, &sa, nullptr);
-  lowerPriority(nice_value);
+  lowerPriority(run.nice_value);
 
-  if (started_at.empty()) started_at = recipe::isoUtcNow();
   auto writeFailed = [&](const std::string & error) {
     try {
       recipe::writeAtomic(dir, recipe::failed(params, started_at, recipe::isoUtcNow(), error));
@@ -255,7 +251,7 @@ int main(int argc, char ** argv)
     return 3;
   }
 
-  const int lock_fd = takeLock(lock_path);
+  const int lock_fd = takeLock(run.lock_path);
   if (lock_fd == -2) {
     writeFailed("interrupted while waiting for another clean");
     return 4;

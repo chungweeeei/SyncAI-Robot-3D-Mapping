@@ -58,8 +58,9 @@ RunResult drive(const World & world, PoseGraphOptimizerConfig config, double yaw
           "fit %.4f xy %.3f corr %.2f/%.2f %s\n",
           c.target_id, c.source_id, c.scan_context, c.coarse, c.accepted,
           std::hypot(gt[c.target_id].x - gt[c.source_id].x, gt[c.target_id].y - gt[c.source_id].y),
-          (gt[c.source_id].yaw - gt[c.target_id].yaw) * 180.0 / M_PI, c.sc_dist, c.overlap_ratio,
-          c.inlier_ratio, c.fitness, c.xy_info_ratio, c.correction_m, c.allowed_m, c.reject_reason);
+          (gt[c.source_id].yaw - gt[c.target_id].yaw) * 180.0 / M_PI, c.sc_dist,
+          c.registration.overlap_ratio, c.registration.inlier_ratio, c.registration.fitness,
+          c.registration.xy_info_ratio, c.correction_m, c.allowed_m, c.reject_reason);
     }
     pgo.smoothAndUpdate();
   }

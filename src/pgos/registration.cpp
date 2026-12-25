@@ -42,7 +42,10 @@ void configureGicp(
   gicp.setRegistrationType("GICP");
   gicp.setMaximumIterations(50);
   gicp.setMaxCorrespondenceDistance(max_corr_dist);
-  gicp.setTransformationEpsilon(1e-6);
+  // m, small_gicp's own default. Finer (it was a micrometre), the optimizer reaches the minimum,
+  // finds no step that lowers the error and gives up as "not converged": a good loop is then
+  // lost or kept by the rounding of the thread sums.
+  gicp.setTransformationEpsilon(5e-4);
 }
 
 bool registerAndScore(

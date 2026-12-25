@@ -1,7 +1,6 @@
 #include "syncai_mapping/pgos/session_aligner.h"
 
 #include <pcl/common/transforms.h>
-#include <pcl/filters/voxel_grid.h>
 
 #include <algorithm>
 #include <chrono>
@@ -9,6 +8,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <unordered_set>
+
+#include "syncai_mapping/pgos/keyframe_stack.h"
 
 namespace syncai_mapping
 {
@@ -25,9 +26,6 @@ constexpr size_t kScorePoints = 400;
 // candidate suppresses its neighbours within twice the candidate grid.
 constexpr double kDistinctDist = 1.0;
 constexpr double kDistinctYaw = 10.0 * M_PI / 180.0;
-// The coarse map is re-voxelised whenever this many points have been stacked, as the live merge
-// does, so it stays the size of the place.
-constexpr size_t kCoarseMapVoxelEvery = 2'000'000;
 
 // 21 bits a coordinate: +-500 km at kScoreVoxel.
 uint64_t cellKey(int64_t x, int64_t y, int64_t z)
@@ -161,20 +159,12 @@ SessionAlignResult SessionAligner::align(
   std::unordered_set<uint64_t> occupied;
   {
     const double reach = request.use_hint ? hint_radius + m_config.target_radius : -1.0;
-    CloudType::Ptr coarse_map(new CloudType);
-    CloudType world;
-    size_t since_voxel = 0;
+    KeyframeStack stack(kScoreVoxel);
     for (const KeyPoseWithCloud & kp : prior) {
       if (reach > 0.0 && !near_hint(kp.t_global, reach)) continue;
-      const CloudType::Ptr & src = kp.preview_cloud ? kp.preview_cloud : kp.body_cloud;
-      pcl::transformPointCloud(*src, world, kp.t_global, Eigen::Quaterniond(kp.r_global));
-      *coarse_map += world;
-      since_voxel += world.size();
-      if (since_voxel >= kCoarseMapVoxelEvery) {
-        coarse_map = voxelized(coarse_map, kScoreVoxel);
-        since_voxel = 0;
-      }
+      stack.add(kp);
     }
+    const CloudType::Ptr coarse_map = stack.take();
     occupied.reserve(coarse_map->size() * 8);
     for (const PointType & p : coarse_map->points) {
       const int64_t cx = cellOf(p.x), cy = cellOf(p.y), cz = cellOf(p.z);

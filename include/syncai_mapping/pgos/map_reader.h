@@ -10,9 +10,8 @@ namespace syncai_mapping
 
 /**
  * A map directory read back as keyframes, for resume_mapping: what save_maps wrote with
- * save_patches (see writeKeyframes in map_writer.h), and nothing else of it. map.pcd is not read
- * (clean_map has rewritten it without the people the patches still hold, and it has no scan
- * origins); the patches are the map.
+ * save_patches (see writeKeyframes in map_writer.h). Not map.pcd, which clean_map has rewritten and
+ * which has no scan origins.
  *
  * A keyframe comes back with its global pose and its body cloud only. Its LIO pose, stamp and
  * path length were never saved and stay at their defaults: PoseGraphOptimizer::loadPrior() holds

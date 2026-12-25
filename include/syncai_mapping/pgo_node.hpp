@@ -175,11 +175,10 @@ private:
     const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud_msg,
     const nav_msgs::msg::Odometry::ConstSharedPtr & odom_msg);
 
-  void sendBroadCastTF(builtin_interfaces::msg::Time & time);
-  // IDLE stand-in for sendBroadCastTF: identity map -> local_frame, no m_pgo access (no lock).
-  // Keeps the console's live scan, which needs this TF, visible before Start.
-  void sendIdentityTF(const builtin_interfaces::msg::Time & time);
-  void publishLoopMarkers(builtin_interfaces::msg::Time & time);
+  // map -> local_frame: the graph's offset while mapping, the identity while IDLE (the console's
+  // live scan needs this TF before a start).
+  void broadcastTF(const builtin_interfaces::msg::Time & time, const M3D & r, const V3D & t);
+  void publishLoopMarkers(const builtin_interfaces::msg::Time & time);
 
   // Publishes mapping_status. Lock-free (atomics only), so callable from anywhere.
   void publishStatus();
@@ -204,10 +203,12 @@ private:
   void timerCB();
 
   // The "map so far" merge: claimed on the timer thread, run on the worker.
-  void publishMapCloud(builtin_interfaces::msg::Time & time);
+  void publishMapCloud(const builtin_interfaces::msg::Time & time);
   void mergeAndPublishMapCloud(
     std::vector<KeyPoseWithCloud> snapshot, size_t prior_count, builtin_interfaces::msg::Time time,
     uint64_t seq);
+  // `cloud` on map_cloud, in the map frame.
+  void publishMapCloudMsg(const CloudType & cloud, const builtin_interfaces::msg::Time & time);
   void publishEmptyMapCloud(const builtin_interfaces::msg::Time & time);
   void publishLoopMarkerDeleteAll();
 
@@ -259,13 +260,18 @@ private:
     bool m_committed = false;
     uint8_t m_previous = syncai_common::msg::MappingStatus::IDLE;
   };
+  // What beginRun did. Not ok: `message` says why and the state is unchanged.
+  struct RunChange
+  {
+    bool ok = false;
+    std::string message;
+    double last_odom_time = 0.0;
+    uint32_t dropped = 0;   // the run's own keyframes
+    uint32_t unloaded = 0;  // a resumed run's saved ones: only freed, they are on disk
+  };
   // The sequence start_mapping (required_phase IDLE) and reset_mapping (MAPPING) share: pause,
-  // reset the LIO, rebuild the graph, resume. On false, `message` says why and the state is
-  // unchanged; on true the node is MAPPING. `dropped` counts the run's own keyframes, `unloaded`
-  // those of the saved map a resumed run held (only freed: they are on disk).
-  bool beginRun(
-    bool reset_lio, uint8_t required_phase, std::string & message, double & last_odom_time,
-    uint32_t & dropped, uint32_t & unloaded);
+  // reset the LIO, rebuild the graph, resume. The node is MAPPING afterwards.
+  RunChange beginRun(bool reset_lio, uint8_t required_phase);
   // The ResetLIO round trip, shared by beginRun and resumeMappingCB: wait for the service, call
   // it, wait for the answer. On false, `message` says why (ending in `kept`) and the LIO was not
   // reset. Never called with m_pgo_mutex held.
@@ -276,6 +282,10 @@ private:
   // Never called with m_pgo_mutex held: the timer shares syncCB's callback group and takes that
   // mutex for its whole body, so holding it here would keep every pair from arriving.
   bool collectAlignmentPairs(double boundary, std::vector<PendingPair> & pairs);
+  // Fills `align`'s hint from the pose the localizer last saved, when resume_use_last_pose is on
+  // and that file is for the map named `map_name` (a map directory's name, as [map] name is).
+  bool hintFromLastPose(
+    const char * tag, const std::string & map_name, SessionAlignRequest & align);
   // Turn "a run" into "no run"; caller holds m_pgo_mutex. Joins the merge worker, replaces the
   // optimizer, empties the buffer and counters, publishes the empty map (clearing /dev/shm) and
   // deletes the loop markers. Does NOT touch phase: the caller stores IDLE or MAPPING.
@@ -348,7 +358,10 @@ private:
   // Experiment (env PGO_AHRS_TOPIC): the vendor IMU's orientation as (stamp, up in the body).
   rclcpp::Subscription<sensor_msgs::msg::Imu>::SharedPtr m_ahrs_sub;
   std::mutex m_ahrs_mutex;
-  std::deque<std::pair<double, Eigen::Vector3d>> m_ahrs;
+  std::deque<std::pair<double, V3D>> m_ahrs;
+  size_t m_ahrs_keyframes = 0;
+  // The mean AHRS up within 50 ms of the keyframe; nullopt = the LIO's own, as without the topic.
+  std::optional<V3D> ahrsUpAt(const PoseWithTime & pose);
 };
 
 }  // namespace syncai_mapping
